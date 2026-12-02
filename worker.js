@@ -830,9 +830,9 @@ async function loadHudlGames(env, ctx) {
     })
     .filter(Boolean);
 
-  for (const manual of manualGames) {
-    if (!usedManualIds.has(manual.id)) games.push(manual);
-  }
+  // Manual schedule entries are only a fallback when Hudl is unavailable.
+  // When Hudl responds successfully, do not append unmatched entries: stale
+  // placeholders would otherwise remain visible alongside the live schedule.
   return games;
 }
 
