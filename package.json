@@ -1,0 +1,8 @@
+{
+  "name": "spartan-youtube-notifier",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/live-detection.test.mjs"
+  }
+}
