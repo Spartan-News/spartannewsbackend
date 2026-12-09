@@ -5,7 +5,19 @@
   "compatibility_date": "2026-10-23",
   "triggers": {
     "crons": ["* * * * *", "*/15 * * * *"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "SCHEDULE_KV",
+      "id": "dca45d55969544a4a963d5100e208af3"
+    }
+  ],
+  "previews": {
+    "kv_namespaces": [
+      {
+        "binding": "SCHEDULE_KV",
+        "id": "dca45d55969544a4a963d5100e208af3"
+      }
+    ]
   }
-  // Bind the existing SCHEDULE_KV namespace before deploy. Create nothing new.
-  // "kv_namespaces": [{ "binding": "SCHEDULE_KV", "id": "<existing SCHEDULE_KV namespace id>" }]
 }

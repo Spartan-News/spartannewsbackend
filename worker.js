@@ -666,7 +666,7 @@ async function ensureYoutubeWebhookSubscriptions(env, ctx) {
 }
 
 async function sendYoutubeNotification(env, videoId, title, isLive, ctx) {
-  if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_KEY) return false;
+  if (!env.ONESIGNAL_APP_ID || !onesignalRestKey(env)) return false;
   const kind = isLive ? "live" : "upload";
   const marker = new Request(`https://shsnews.live/__youtube_notified/${videoId}/${kind}`);
   const cache = caches.default;
@@ -1191,7 +1191,7 @@ function applyClassified(state, classified, now, meta) {
 
 async function deliverClaimedNotification(env, ctx, note) {
   if (!note) return;
-  if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_KEY) {
+  if (!env.ONESIGNAL_APP_ID || !onesignalRestKey(env)) {
     await mutateYouTubeState(env, ctx, async (state) => {
       releaseClaim(state, note.videoId, note.isLive ? "live" : "upload");
     });
@@ -1870,7 +1870,7 @@ function describeChange(prev, g) {
 
 async function publishChanges(env, prev, next, notify) {
   const sent = { alerts: 0, liveActivities: 0, androidPins: 0, errors: [] };
-  if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_KEY) {
+  if (!env.ONESIGNAL_APP_ID || !onesignalRestKey(env)) {
     sent.skipped = "OneSignal is not configured on the Worker";
     return sent;
   }
@@ -1935,8 +1935,12 @@ const liveState = (g) => ({
   status: g.status,
 });
 
+function onesignalRestKey(env) {
+  return env.ONESIGNAL_REST_KEY || env.ONESIGNAL_REST_API_KEY || "";
+}
+
 function osAuthHeader(env) {
-  const k = String(env.ONESIGNAL_REST_KEY || "");
+  const k = String(onesignalRestKey(env));
   return (k.startsWith("os_v2") ? "Key " : "Basic ") + k;
 }
 
@@ -1981,7 +1985,7 @@ function updateLiveActivity(env, g, ending) {
 }
 
 async function sendAndroidLive(env, g, event, subscriptionIds) {
-  if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_KEY) return { ok: false, status: 0, body: "OneSignal not configured" };
+  if (!env.ONESIGNAL_APP_ID || !onesignalRestKey(env)) return { ok: false, status: 0, body: "OneSignal not configured" };
 
   const live = {
     key: "score",
