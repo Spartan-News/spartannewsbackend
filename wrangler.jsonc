@@ -6,4 +6,6 @@
   "triggers": {
     "crons": ["* * * * *", "*/15 * * * *"]
   }
+  // Bind the existing SCHEDULE_KV namespace before deploy. Create nothing new.
+  // "kv_namespaces": [{ "binding": "SCHEDULE_KV", "id": "<existing SCHEDULE_KV namespace id>" }]
 }

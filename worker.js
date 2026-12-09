@@ -8,6 +8,11 @@ const HUDL_SCHOOL_ID = "6979";
 const GOOGLE_CALENDAR_ID = "fce03f2af58e6d303b610da3df6e39245d0e7e8a4bbbe0ce5655d48cfd807584@group.calendar.google.com";
 const SPARTAN_LIVE_CHANNEL_ID = "UCMbRanNiBOBeop8qZkBAwlA";
 const YOUTUBE_WEBHOOK_CALLBACK = "https://noti.router.app.shsnews.live/youtube-webhook";
+const YT_STATE_KEY = "youtube_live_state";
+const YT_LOCK_KEY = "youtube_live_state_lock";
+const YT_PUBLIC_CACHE_URL = "https://shsnews.live/__youtube_live/public_check";
+const YT_STATE_CACHE_URL = "https://shsnews.live/__youtube_live/state";
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
 const GAMES = [
   {
@@ -33,7 +38,8 @@ export default {
       refreshHudlLiveActivities(env, ctx),
       ensureYoutubeWebhookSubscriptions(env, ctx),
     ];
-    // PubSub sends prompt upload/live callbacks; the API check is a low-frequency fallback.
+    // PubSub updates KV through videos.list. The 15-minute cron rechecks stored ids only.
+    // search.list is reserved for the explicit admin bootstrap endpoint.
     if (event.cron === "*/15 * * * *") tasks.push(refreshYouTubeLiveNotification(env, ctx));
     ctx.waitUntil(Promise.all(tasks));
   },
@@ -81,43 +87,31 @@ export default {
         return json({ error: "Unsupported YouTube channel" }, 400, corsHeaders);
       }
 
-      const apiKey = env.YOUTUBE_API_KEY || env.VITE_YOUTUBE_API_KEY;
-      if (!apiKey) {
-        return json({ error: "Missing YOUTUBE_API_KEY in Worker env" }, 500, corsHeaders);
-      }
-
+      // Page loads read KV/Cache only. They must not call YouTube, and a quota or
+      // network failure stored by the cron must not be reported as offline.
       try {
-        const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
-        searchUrl.search = new URLSearchParams({
-          part: "snippet",
-          channelId: "UCMbRanNiBOBeop8qZkBAwlA",
-          eventType: "live",
-          maxResults: "25",
-          type: "video",
-          videoEmbeddable: "true",
-          key: apiKey,
-        }).toString();
+        const cacheControlFor = (body) => body.status === "unknown" ? "public, max-age=5" : "public, max-age=15";
+        const cached = await readPublicLiveCache();
+        if (cached) {
+          return json(cached.body, 200, { ...corsHeaders, "Cache-Control": cached.cacheControl || cacheControlFor(cached.body) });
+        }
 
-        const searchData = await fetchYouTubeApiJson(
-          searchUrl.toString(),
-          "streams-live-UCMbRanNiBOBeop8qZkBAwlA",
-          30,
-          ctx
-        );
-        const searchItems = searchData.items || [];
-        const stream = searchItems[0];
-        return json(
-          {
-            isLive: Boolean(stream),
-            videoId: stream ? stream.id.videoId : null,
-            title: stream ? stream.snippet.title : "",
-          },
-          200,
-          { ...corsHeaders, "Cache-Control": "public, max-age=30" }
-        );
+        const state = await readYouTubeState(env);
+        const body = publicLiveStatus(state);
+        const cacheControl = cacheControlFor(body);
+        try {
+          await writePublicLiveCache(body, cacheControl);
+        } catch (cacheErr) {
+          console.error("check-live cache write failed:", cacheErr);
+        }
+        return json(body, 200, { ...corsHeaders, "Cache-Control": cacheControl });
       } catch (err) {
-        console.error("YouTube live status request failed:", err);
-        return json({ error: err.message || "YouTube live status request failed" }, 502, corsHeaders);
+        console.error("YouTube live status read failed:", err);
+        return json(
+          { isLive: null, status: "unknown", stale: true, videoId: null, title: "" },
+          200,
+          { ...corsHeaders, "Cache-Control": "public, max-age=5" }
+        );
       }
     }
 
@@ -376,7 +370,117 @@ export default {
     }
 
     // -------------------------------------------------------------------------
-    // 6. YOUTUBE LIVE WEBHOOK NOTIFIER (/youtube-webhook)
+    // 6. YOUTUBE LIVE BOOTSTRAP (/admin/api/youtube-live)
+    // Explicit discovery / manual video id. Never called by page views.
+    // -------------------------------------------------------------------------
+    if (url.pathname === "/admin/api/youtube-live") {
+      const adminHeaders = { ...corsHeaders, "Cache-Control": "no-store" };
+      const denied = await requireAdmin(request, env, adminHeaders);
+      if (denied) return denied;
+
+      try {
+        if (request.method === "GET") {
+          const state = await readYouTubeState(env);
+          return json(adminLivePayload(env, state), 200, adminHeaders);
+        }
+
+        if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, adminHeaders);
+
+        let body = {};
+        const text = await request.text();
+        if (text) {
+          try {
+            body = JSON.parse(text);
+          } catch {
+            return json({ error: "Invalid JSON" }, 400, adminHeaders);
+          }
+        }
+
+        const videoId = typeof body.videoId === "string" ? body.videoId.trim() : "";
+        if (videoId) {
+          if (!YOUTUBE_VIDEO_ID_RE.test(videoId)) {
+            return json({ error: "videoId must be an 11-character YouTube video id." }, 400, adminHeaders);
+          }
+          const titleHint = typeof body.title === "string" && body.title.trim()
+            ? body.title.trim().slice(0, 200)
+            : "Spartan News Live";
+          const info = await fetchYouTubeVideos(env, [videoId], ctx);
+          if (!info.ok) {
+            console.error("Admin bootstrap videos.list failed:", info.message);
+            await storeUnverifiedVideo(env, ctx, {
+              videoId,
+              title: titleHint,
+              errorKind: info.error,
+              eventKey: `admin:${videoId}`,
+              makeActive: true,
+            });
+            const state = await readYouTubeState(env);
+            return json({
+              ...adminLivePayload(env, state),
+              ok: true,
+              stored: true,
+              verified: false,
+              quotaExceeded: info.error === "quota",
+              searchCalls: 0,
+              message: info.error === "quota"
+                ? "No search.list call was made. videos.list could not verify the supplied video id because YouTube quota is exhausted. The id is stored and /check-live will not report offline. It will be verified with videos.list after quota recovers."
+                : "No search.list call was made. The supplied video id is stored, but videos.list was unavailable so it is not verified yet. /check-live will not report offline.",
+            }, 200, adminHeaders);
+          }
+
+          await applyVideoSnapshots(env, ctx, info.videos, [videoId], {
+            source: "admin",
+            verified: true,
+            fallbackTitle: titleHint,
+            eventKey: `admin:${videoId}:${info.videos[0]?.snippet?.liveBroadcastContent || "missing"}`,
+          });
+          const state = await readYouTubeState(env);
+          return json({
+            ...adminLivePayload(env, state),
+            ok: true,
+            stored: true,
+            verified: true,
+            quotaExceeded: false,
+            searchCalls: 0,
+          }, 200, adminHeaders);
+        }
+
+        if (body.discover !== true && body.discover !== "true") {
+          return json({
+            error: "Pass {\"discover\":true} to search for the current broadcast, or {\"videoId\":\"...\"} to store a known id without search.list.",
+          }, 400, adminHeaders);
+        }
+
+        const discovered = await discoverChannelBroadcast(env, ctx);
+        const state = await readYouTubeState(env);
+        if (!discovered.ok) {
+          return json({
+            ...adminLivePayload(env, state),
+            ok: false,
+            stored: false,
+            verified: false,
+            quotaExceeded: Boolean(discovered.quotaExceeded),
+            searchCalls: discovered.searchCalls || 0,
+            error: discovered.error,
+          }, discovered.status || 502, adminHeaders);
+        }
+        return json({
+          ...adminLivePayload(env, state),
+          ok: true,
+          stored: true,
+          verified: true,
+          found: Boolean(discovered.found),
+          quotaExceeded: false,
+          searchCalls: discovered.searchCalls || 0,
+        }, 200, adminHeaders);
+      } catch (err) {
+        console.error("YouTube live bootstrap failed:", err);
+        return json({ error: "Live state storage is unavailable." }, 503, adminHeaders);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. YOUTUBE LIVE WEBHOOK NOTIFIER (/youtube-webhook)
     // -------------------------------------------------------------------------
     if (url.pathname === "/youtube-webhook") {
       if (request.method === "GET") {
@@ -387,24 +491,43 @@ export default {
       if (request.method === "POST") {
         try {
           const xmlText = await request.text();
-          if (xmlText.includes("<yt:videoId>") && xmlText.includes("<entry>")) {
-            const entryXml = xmlText.slice(xmlText.indexOf("<entry>"));
-            const videoIdMatch = entryXml.match(/<yt:videoId>(.*?)<\/yt:videoId>/);
-            const titleMatch = entryXml.match(/<title>(.*?)<\/title>/);
-
-            const videoId = videoIdMatch ? videoIdMatch[1] : null;
-            const videoTitle = titleMatch ? decodeXml(titleMatch[1]) : "Spartan News video";
-            const channelMatch = entryXml.match(/<yt:channelId>(.*?)<\/yt:channelId>/);
-            const channelId = channelMatch ? channelMatch[1] : "";
-            if (videoId && env.ONESIGNAL_APP_ID && env.ONESIGNAL_REST_KEY) {
-              const videoInfo = await getYouTubeVideoInfo(env, videoId, ctx);
-              const isLive = videoInfo?.snippet?.liveBroadcastContent === "live" ||
-                (Boolean(videoInfo?.liveStreamingDetails?.actualStartTime) && !videoInfo?.liveStreamingDetails?.actualEndTime) ||
-                (!videoInfo && channelId === SPARTAN_LIVE_CHANNEL_ID);
-
-              // Upcoming broadcasts should alert users only once they are actually live.
-              if (videoInfo?.snippet?.liveBroadcastContent !== "upcoming") {
-                await sendYoutubeNotification(env, videoId, videoTitle, isLive, ctx);
+          const parsed = parseYouTubeWebhook(xmlText);
+          if (parsed.deletedId) {
+            await applyVideoSnapshots(env, ctx, [], [parsed.deletedId], {
+              source: "webhook-delete",
+              verified: false,
+              observedAt: parsed.updated || new Date().toISOString(),
+            });
+          } else if (parsed.videoId) {
+            const eventKey = `${parsed.videoId}:${parsed.updated || parsed.title || "event"}`;
+            const claimed = await claimWebhookDelivery(env, ctx, eventKey);
+            if (claimed) {
+              try {
+                const info = await fetchYouTubeVideos(env, [parsed.videoId], ctx);
+                if (!info.ok) {
+                  console.error("YouTube webhook videos.list failed:", info.message);
+                  await storeUnverifiedVideo(env, ctx, {
+                    videoId: parsed.videoId,
+                    title: parsed.title || "Spartan News video",
+                    errorKind: info.error,
+                    eventKey,
+                    makeActive: false,
+                    channelId: parsed.channelId,
+                  });
+                } else if (parsed.channelId && parsed.channelId !== SPARTAN_LIVE_CHANNEL_ID) {
+                  await handleOtherChannelVideo(env, ctx, parsed, info.videos[0] || null, eventKey);
+                } else {
+                  await applyVideoSnapshots(env, ctx, info.videos, [parsed.videoId], {
+                    source: "webhook",
+                    verified: true,
+                    eventKey,
+                    fallbackTitle: parsed.title,
+                    observedAt: parsed.updated || new Date().toISOString(),
+                  });
+                }
+              } catch (err) {
+                console.error("YouTube webhook processing failed:", err);
+                await releaseInflight(env, ctx, eventKey);
               }
             }
           }
@@ -419,11 +542,17 @@ export default {
   },
 };
 
-async function fetchYouTubeApiJson(url, cacheId, maxAgeSeconds, ctx) {
+async function fetchYouTubeApiJson(url, cacheId, maxAgeSeconds, ctx, options = {}) {
+  if (String(url).includes("/youtube/v3/search") && !String(cacheId).startsWith("admin-search-")) {
+    throw new Error("search.list is disabled outside the admin bootstrap endpoint");
+  }
+  const cacheable = options.cacheable !== false && maxAgeSeconds > 0;
   const cache = caches.default;
   const cacheKey = new Request(`https://shsnews.live/__youtube_cache/${encodeURIComponent(cacheId)}`);
-  const cached = await cache.match(cacheKey);
-  if (cached) return cached.json();
+  if (cacheable) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return cached.json();
+  }
 
   const response = await fetch(url);
   let data;
@@ -437,13 +566,15 @@ async function fetchYouTubeApiJson(url, cacheId, maxAgeSeconds, ctx) {
     throw new Error(data.error && data.error.message ? data.error.message : `YouTube API error (${response.status})`);
   }
 
-  const cacheResponse = new Response(JSON.stringify(data), {
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": `public, max-age=${maxAgeSeconds}`,
-    },
-  });
-  ctx.waitUntil(cache.put(cacheKey, cacheResponse));
+  if (cacheable) {
+    const cacheResponse = new Response(JSON.stringify(data), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
+      },
+    });
+    ctx.waitUntil(cache.put(cacheKey, cacheResponse));
+  }
   return data;
 }
 
@@ -463,42 +594,30 @@ async function refreshHudlLiveActivities(env, ctx) {
 }
 
 async function refreshYouTubeLiveNotification(env, ctx) {
-  const apiKey = env.YOUTUBE_API_KEY || env.VITE_YOUTUBE_API_KEY;
-  if (!apiKey) return;
   try {
-    const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
-    searchUrl.search = new URLSearchParams({
-      part: "snippet",
-      channelId: SPARTAN_LIVE_CHANNEL_ID,
-      eventType: "live",
-      maxResults: "1",
-      type: "video",
-      key: apiKey,
-    }).toString();
-    const data = await fetchYouTubeApiJson(searchUrl.toString(), `push-live-${SPARTAN_LIVE_CHANNEL_ID}`, 30, ctx);
-    const stream = data.items?.[0];
-    const currentVideoId = stream?.id?.videoId || "";
-    const stateCache = caches.default;
-    const stateKey = new Request("https://shsnews.live/__youtube_live/active_video");
-    const cachedState = await stateCache.match(stateKey);
-    const previousVideoId = env.SCHEDULE_KV
-      ? (await env.SCHEDULE_KV.get("active_youtube_live_id") || "")
-      : (cachedState ? await cachedState.text() : "");
+    const state = await readYouTubeState(env);
+    const ids = idsToVerify(state);
+    // No stored broadcast: do not discover with search.list. Bootstrap does that.
+    if (!ids.length) return;
 
-    if (currentVideoId && currentVideoId !== previousVideoId) {
-      const pushed = await sendYoutubeNotification(env, currentVideoId, stream.snippet?.title || "Spartan News Live", true, ctx);
-      if (pushed) {
-        if (env.SCHEDULE_KV) await env.SCHEDULE_KV.put("active_youtube_live_id", currentVideoId);
-        else ctx.waitUntil(stateCache.put(stateKey, new Response(currentVideoId, {
-          headers: { "Cache-Control": "public, max-age=28800" },
-        })));
-      }
-    } else if (!currentVideoId && previousVideoId) {
-      if (env.SCHEDULE_KV) await env.SCHEDULE_KV.delete("active_youtube_live_id");
-      else await stateCache.delete(stateKey);
+    const info = await fetchYouTubeVideos(env, ids, ctx);
+    if (!info.ok) {
+      console.error("Scheduled YouTube videos.list check failed:", info.message);
+      await recordVerificationFailure(env, ctx, info.error);
+      return;
     }
+    await applyVideoSnapshots(env, ctx, info.videos, ids, {
+      source: "cron",
+      verified: true,
+      observedAt: new Date().toISOString(),
+    });
   } catch (err) {
     console.error("Scheduled YouTube live notification check failed:", err);
+    try {
+      await recordVerificationFailure(env, ctx, "unavailable");
+    } catch (storeErr) {
+      console.error("Unable to record YouTube verification failure:", storeErr);
+    }
   }
 }
 
@@ -563,6 +682,8 @@ async function sendYoutubeNotification(env, videoId, title, isLive, ctx) {
     url: targetUrl,
     web_url: targetUrl,
     app_url: targetUrl,
+    collapse_id: `yt_${kind}_${videoId}`.slice(0, 64),
+    web_push_topic: `yt_${kind}_${videoId}`.slice(0, 64),
     big_picture: thumbnailUrl,
     ios_attachments: { stream_thumb: thumbnailUrl },
     data: { type: isLive ? "youtube-live" : "youtube-upload", videoId, title, url: targetUrl },
@@ -577,22 +698,750 @@ async function sendYoutubeNotification(env, videoId, title, isLive, ctx) {
   return true;
 }
 
-async function getYouTubeVideoInfo(env, videoId, ctx) {
-  const apiKey = env.YOUTUBE_API_KEY || env.VITE_YOUTUBE_API_KEY;
-  if (!apiKey) return null;
+function youtubeApiKey(env) {
+  return env.YOUTUBE_API_KEY || env.VITE_YOUTUBE_API_KEY || "";
+}
+
+function classifyYouTubeError(err) {
+  const message = String(err && err.message || err || "").toLowerCase();
+  if (message.includes("quota") || message.includes("dailylimitexceeded") || message.includes("ratelimitexceeded")) {
+    return "quota";
+  }
+  return "unavailable";
+}
+
+async function fetchYouTubeVideos(env, videoIds, ctx) {
+  const apiKey = youtubeApiKey(env);
+  const ids = [...new Set((videoIds || []).filter(Boolean))];
+  if (!apiKey) return { ok: false, error: "unavailable", message: "Missing YOUTUBE_API_KEY", videos: [] };
+  if (!ids.length) return { ok: true, videos: [] };
   try {
     const url = new URL("https://www.googleapis.com/youtube/v3/videos");
     url.search = new URLSearchParams({
       part: "snippet,liveStreamingDetails",
-      id: videoId,
+      id: ids.join(","),
       key: apiKey,
     }).toString();
-    const data = await fetchYouTubeApiJson(url.toString(), `video-${videoId}`, 30, ctx);
-    return data.items?.[0] || null;
+    // Do not cache videos.list. A broadcast can go from upcoming to live within the
+    // old 30s TTL, and page views no longer need this response cached.
+    const cacheId = ids.length === 1 ? `video-${ids[0]}` : `videos-${ids.slice().sort().join(",")}`;
+    const data = await fetchYouTubeApiJson(url.toString(), cacheId, 0, ctx, { cacheable: false });
+    return { ok: true, videos: Array.isArray(data.items) ? data.items : [] };
   } catch (err) {
-    console.error("Unable to classify YouTube webhook video:", err);
+    return { ok: false, error: classifyYouTubeError(err), message: String(err.message || err), videos: [] };
+  }
+}
+
+async function youtubeSearch(env, ctx, eventType) {
+  const apiKey = youtubeApiKey(env);
+  if (!apiKey) return { ok: false, error: "unavailable", message: "Missing YOUTUBE_API_KEY", items: [] };
+  const url = new URL("https://www.googleapis.com/youtube/v3/search");
+  url.search = new URLSearchParams({
+    part: "snippet",
+    channelId: SPARTAN_LIVE_CHANNEL_ID,
+    eventType,
+    maxResults: "5",
+    type: "video",
+    videoEmbeddable: "true",
+    key: apiKey,
+  }).toString();
+  try {
+    const data = await fetchYouTubeApiJson(url.toString(), `admin-search-${eventType}`, 15, ctx);
+    return { ok: true, items: Array.isArray(data.items) ? data.items : [] };
+  } catch (err) {
+    console.error("YouTube search.list failed:", err.message || err);
+    return { ok: false, error: classifyYouTubeError(err), message: String(err.message || err), items: [] };
+  }
+}
+
+function classifyVideo(video) {
+  const details = video && video.liveStreamingDetails ? video.liveStreamingDetails : null;
+  const live = video && video.snippet && video.snippet.liveBroadcastContent ? video.snippet.liveBroadcastContent : "none";
+  const base = {
+    videoId: video && video.id,
+    title: video && video.snippet && video.snippet.title || "",
+    channelId: video && video.snippet && video.snippet.channelId || "",
+    scheduledStartTime: details && details.scheduledStartTime || null,
+    actualStartTime: details && details.actualStartTime || null,
+    actualEndTime: details && details.actualEndTime || null,
+  };
+  if (details && details.actualEndTime) return { ...base, phase: "ended" };
+  if (live === "live" || (details && details.actualStartTime)) return { ...base, phase: "live" };
+  if (live === "upcoming" || (details && details.scheduledStartTime)) return { ...base, phase: "upcoming" };
+  return { ...base, phase: "upload" };
+}
+
+function emptyYouTubeState() {
+  return {
+    generation: "",
+    active: { videoId: null, title: "", status: "unknown", updated: null },
+    lastKnown: { videoId: null, title: "", status: null, updated: null },
+    monitored: [],
+    verification: { ok: null, checkedAt: null, error: null },
+    notified: {},
+    handledEvents: [],
+    inflight: {},
+    observations: {},
+  };
+}
+
+function normalizeYouTubeState(raw) {
+  const state = emptyYouTubeState();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return state;
+  state.generation = typeof raw.generation === "string" ? raw.generation : "";
+  if (raw.active && typeof raw.active === "object") state.active = { ...state.active, ...raw.active };
+  if (raw.lastKnown && typeof raw.lastKnown === "object") state.lastKnown = { ...state.lastKnown, ...raw.lastKnown };
+  state.monitored = Array.isArray(raw.monitored) ? raw.monitored.slice(-20) : [];
+  if (raw.verification && typeof raw.verification === "object") state.verification = { ...state.verification, ...raw.verification };
+  state.notified = raw.notified && typeof raw.notified === "object" && !Array.isArray(raw.notified) ? { ...raw.notified } : {};
+  state.handledEvents = Array.isArray(raw.handledEvents) ? raw.handledEvents.slice(-100) : [];
+  state.inflight = raw.inflight && typeof raw.inflight === "object" && !Array.isArray(raw.inflight) ? { ...raw.inflight } : {};
+  state.observations = raw.observations && typeof raw.observations === "object" && !Array.isArray(raw.observations) ? { ...raw.observations } : {};
+  return state;
+}
+
+function legacyLiveState(videoId, title, updated) {
+  const stamp = updated || new Date(0).toISOString();
+  const name = title || "Spartan News Live";
+  return normalizeYouTubeState({
+    active: { videoId, title: name, status: "live", updated: stamp },
+    lastKnown: { videoId, title: name, status: "live", updated: stamp },
+    monitored: [{ videoId, title: name, phase: "live", updated: stamp }],
+    verification: { ok: true, checkedAt: stamp, error: null },
+    observations: { [videoId]: { phase: "live", observedAt: stamp } },
+    notified: { [`${videoId}:live`]: stamp },
+  });
+}
+
+async function readYouTubeState(env) {
+  if (env && env.SCHEDULE_KV) {
+    try {
+      const blob = await env.SCHEDULE_KV.get(YT_STATE_KEY, "json");
+      if (blob && typeof blob === "object" && !Array.isArray(blob)) return normalizeYouTubeState(blob);
+      const legacyId = await env.SCHEDULE_KV.get("active_youtube_live_id");
+      if (legacyId) {
+        const title = await env.SCHEDULE_KV.get("active_youtube_live_title");
+        const updated = await env.SCHEDULE_KV.get("active_youtube_live_updated");
+        return legacyLiveState(legacyId, title, updated);
+      }
+      return emptyYouTubeState();
+    } catch (err) {
+      console.error("SCHEDULE_KV read failed:", err);
+    }
+  }
+
+  try {
+    const cached = await readCachedYouTubeState();
+    if (cached) return cached;
+  } catch (err) {
+    console.error("YouTube live cache read failed:", err);
+  }
+  return emptyYouTubeState();
+}
+
+async function readCachedYouTubeState() {
+  const cached = await caches.default.match(new Request(YT_STATE_CACHE_URL));
+  if (!cached) return null;
+  try {
+    return normalizeYouTubeState(await cached.json());
+  } catch (err) {
+    console.error("YouTube live cache payload was invalid:", err);
     return null;
   }
+}
+
+async function readPublicLiveCache() {
+  const cached = await caches.default.match(new Request(YT_PUBLIC_CACHE_URL));
+  if (!cached) return null;
+  try {
+    return {
+      body: await cached.json(),
+      cacheControl: cached.headers.get("Cache-Control") || "public, max-age=15",
+    };
+  } catch (err) {
+    console.error("Cached /check-live payload was invalid:", err);
+    return null;
+  }
+}
+
+async function writePublicLiveCache(body, cacheControl) {
+  await caches.default.put(new Request(YT_PUBLIC_CACHE_URL), new Response(JSON.stringify(body), {
+    headers: { "Content-Type": "application/json", "Cache-Control": cacheControl },
+  }));
+}
+
+async function invalidatePublicLiveCache() {
+  try {
+    await caches.default.delete(new Request(YT_PUBLIC_CACHE_URL));
+  } catch (err) {
+    console.error("Unable to invalidate /check-live cache:", err);
+  }
+}
+
+function publicLiveStatus(state) {
+  const active = state && state.active || {};
+  const last = state && state.lastKnown || {};
+  const failed = Boolean(state && state.verification && state.verification.ok === false);
+
+  if (failed) {
+    let videoId = null;
+    let title = "";
+    if (active.status === "live" && active.videoId) {
+      videoId = active.videoId;
+      title = active.title || last.title || "";
+    } else if (last.videoId) {
+      videoId = last.videoId;
+      title = last.title || "";
+    }
+    return { isLive: null, status: "unknown", stale: true, videoId, title };
+  }
+
+  if (active.status === "live" && active.videoId) {
+    return { isLive: true, status: "live", videoId: active.videoId, title: active.title || "" };
+  }
+
+  if (active.status === "offline") {
+    return { isLive: false, status: "offline", videoId: null, title: "" };
+  }
+
+  return { isLive: null, status: "unknown", stale: true, videoId: null, title: "" };
+}
+
+function idsToVerify(state) {
+  const ids = [];
+  const push = (id) => {
+    if (id && !ids.includes(id)) ids.push(id);
+  };
+  if (state && state.active && state.active.status === "live") push(state.active.videoId);
+  for (const entry of (state && state.monitored) || []) {
+    if (entry && (entry.phase === "live" || entry.phase === "upcoming" || entry.phase === "unverified")) {
+      push(entry.videoId);
+    }
+  }
+  return ids.slice(0, 50);
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let youtubeCacheQueue = Promise.resolve();
+
+function enqueueCacheMutation(task) {
+  const run = youtubeCacheQueue.then(task, task);
+  youtubeCacheQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+async function acquireYouTubeLock(env) {
+  if (!env || !env.SCHEDULE_KV) return { mode: "cache" };
+  const token = crypto.randomUUID();
+  const kv = env.SCHEDULE_KV;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      const existing = await kv.get(YT_LOCK_KEY);
+      if (!existing) {
+        await kv.put(YT_LOCK_KEY, token, { expirationTtl: 60 });
+        const winner = await kv.get(YT_LOCK_KEY);
+        if (winner === token) return { mode: "kv", token };
+      }
+    } catch (err) {
+      console.error("YouTube live state lock failed:", err);
+      return { mode: "none" };
+    }
+    await delay(15 + attempt);
+  }
+  console.error("YouTube live state lock was not acquired; applying a best-effort update");
+  return { mode: "none" };
+}
+
+async function releaseYouTubeLock(env, lock) {
+  if (!lock || lock.mode !== "kv" || !env || !env.SCHEDULE_KV) return;
+  try {
+    const current = await env.SCHEDULE_KV.get(YT_LOCK_KEY);
+    if (current === lock.token) await env.SCHEDULE_KV.delete(YT_LOCK_KEY);
+  } catch (err) {
+    console.error("Failed to release YouTube live state lock:", err);
+  }
+}
+
+async function verifyYouTubeStamp(env, stamp) {
+  if (env && env.SCHEDULE_KV) {
+    try {
+      const raw = await env.SCHEDULE_KV.get(YT_STATE_KEY, "json");
+      if (raw && raw.generation === stamp) return true;
+    } catch (err) {
+      console.error("YouTube live state verify failed:", err);
+    }
+  }
+  try {
+    const cached = await readCachedYouTubeState();
+    return Boolean(cached && cached.generation === stamp);
+  } catch (err) {
+    console.error("YouTube live cache verify failed:", err);
+    return false;
+  }
+}
+
+async function mirrorLiveKeys(kv, state) {
+  const active = state.active || {};
+  if (active.status === "live" && active.videoId) {
+    await kv.put("active_youtube_live_id", active.videoId);
+    await kv.put("active_youtube_live_title", active.title || "");
+    await kv.put("active_youtube_live_status", "live");
+  } else {
+    await kv.delete("active_youtube_live_id");
+    if (active.title) await kv.put("active_youtube_live_title", active.title);
+    else await kv.delete("active_youtube_live_title");
+    await kv.put("active_youtube_live_status", active.status || "unknown");
+  }
+  await kv.put("active_youtube_live_updated", active.updated || new Date().toISOString());
+}
+
+async function writeCachedYouTubeState(serialized) {
+  await caches.default.put(new Request(YT_STATE_CACHE_URL), new Response(serialized, {
+    headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=604800" },
+  }));
+  await invalidatePublicLiveCache();
+}
+
+async function persistYouTubeState(env, state) {
+  const serialized = JSON.stringify(state);
+  let kvOk = false;
+  if (env && env.SCHEDULE_KV) {
+    try {
+      await env.SCHEDULE_KV.put(YT_STATE_KEY, serialized);
+      await mirrorLiveKeys(env.SCHEDULE_KV, state);
+      kvOk = true;
+    } catch (err) {
+      console.error("SCHEDULE_KV write failed:", err);
+    }
+  }
+  try {
+    await writeCachedYouTubeState(serialized);
+  } catch (err) {
+    console.error("YouTube live cache write failed:", err);
+    if (!kvOk) throw err;
+  }
+}
+
+async function mutateYouTubeState(env, ctx, build) {
+  const run = async () => {
+    const lock = await acquireYouTubeLock(env);
+    let lastStamp = "";
+    let lastOutcome = {};
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const state = await readYouTubeState(env);
+        if (lastStamp && state.generation === lastStamp) return lastOutcome;
+        const outcome = (await build(state)) || {};
+        const stamp = crypto.randomUUID();
+        state.generation = stamp;
+        await persistYouTubeState(env, state);
+        if (await verifyYouTubeStamp(env, stamp)) return outcome;
+        lastStamp = stamp;
+        lastOutcome = outcome;
+        await delay(10 + attempt * 10);
+      }
+      if (lastStamp && (await readYouTubeState(env)).generation === lastStamp) return lastOutcome;
+      console.error("YouTube live state update could not be confirmed");
+      return {};
+    } finally {
+      await releaseYouTubeLock(env, lock);
+    }
+  };
+
+  if (!env || !env.SCHEDULE_KV) return enqueueCacheMutation(run);
+  return run();
+}
+
+function upsertMonitored(state, entry) {
+  state.monitored = (state.monitored || []).filter((item) => item && item.videoId !== entry.videoId);
+  state.monitored.push(entry);
+  if (state.monitored.length > 20) state.monitored = state.monitored.slice(-20);
+}
+
+function removeMonitored(state, videoId) {
+  state.monitored = (state.monitored || []).filter((item) => item && item.videoId !== videoId);
+}
+
+function promoteOrClear(state, videoId, now, fallbackStatus) {
+  const other = (state.monitored || []).find((entry) => entry && entry.phase === "live" && entry.videoId !== videoId);
+  if (other) {
+    state.active = { videoId: other.videoId, title: other.title || "", status: "live", updated: now };
+    state.lastKnown = { videoId: other.videoId, title: other.title || "", status: "live", updated: now };
+    return;
+  }
+  state.active = {
+    videoId: null,
+    title: "",
+    status: fallbackStatus === "unknown" ? "unknown" : "offline",
+    updated: now,
+  };
+}
+
+function takeClaim(state, videoId, kind) {
+  state.notified = state.notified && typeof state.notified === "object" ? state.notified : {};
+  const key = `${videoId}:${kind}`;
+  if (state.notified[key]) return false;
+  state.notified[key] = new Date().toISOString();
+  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  for (const [entryKey, stamped] of Object.entries(state.notified)) {
+    const at = Date.parse(stamped);
+    if (!Number.isFinite(at) || at < cutoff) delete state.notified[entryKey];
+  }
+  if (!state.notified[key]) state.notified[key] = new Date().toISOString();
+  return true;
+}
+
+function releaseClaim(state, videoId, kind) {
+  if (!state.notified) return;
+  delete state.notified[`${videoId}:${kind}`];
+}
+
+function rememberEvent(state, eventKey) {
+  if (!eventKey) return;
+  state.handledEvents = Array.isArray(state.handledEvents) ? state.handledEvents : [];
+  if (!state.handledEvents.includes(eventKey)) state.handledEvents.push(eventKey);
+  if (state.handledEvents.length > 100) state.handledEvents.splice(0, state.handledEvents.length - 100);
+}
+
+function clearInflight(state, eventKey) {
+  if (!eventKey || !state.inflight) return;
+  delete state.inflight[eventKey];
+}
+
+function noteObservation(state, videoId, phase, observedAt) {
+  if (!videoId) return true;
+  state.observations = state.observations && typeof state.observations === "object" ? state.observations : {};
+  const prev = state.observations[videoId];
+  if (prev && prev.observedAt && observedAt && observedAt < prev.observedAt) return false;
+  state.observations[videoId] = { phase, observedAt: observedAt || new Date().toISOString() };
+  const keys = Object.keys(state.observations);
+  if (keys.length > 50) {
+    keys.sort((a, b) => String(state.observations[a].observedAt).localeCompare(String(state.observations[b].observedAt)));
+    for (const key of keys.slice(0, keys.length - 50)) delete state.observations[key];
+  }
+  return true;
+}
+
+function applyClassified(state, classified, now, meta) {
+  const videoId = classified.videoId;
+  if (!videoId) return null;
+  const observedAt = meta && meta.observedAt || now;
+  if (!noteObservation(state, videoId, classified.phase, observedAt)) return null;
+
+  const title = classified.title || (meta && meta.fallbackTitle) || "Spartan News video";
+  if (classified.phase === "live") {
+    state.active = { videoId, title, status: "live", updated: now };
+    state.lastKnown = { videoId, title, status: "live", updated: now };
+    upsertMonitored(state, {
+      videoId,
+      title,
+      phase: "live",
+      updated: now,
+      scheduledStartTime: classified.scheduledStartTime || null,
+    });
+    if (takeClaim(state, videoId, "live")) return { videoId, title, isLive: true };
+    return null;
+  }
+
+  if (classified.phase === "upcoming") {
+    upsertMonitored(state, {
+      videoId,
+      title,
+      phase: "upcoming",
+      updated: now,
+      scheduledStartTime: classified.scheduledStartTime || null,
+    });
+    if (state.active && state.active.videoId === videoId) promoteOrClear(state, videoId, now, "offline");
+    else if (!state.active || state.active.status !== "live") {
+      state.active = { videoId: null, title: "", status: "offline", updated: now };
+    }
+    return null;
+  }
+
+  if (classified.phase === "ended") {
+    removeMonitored(state, videoId);
+    if (!state.active || state.active.videoId === videoId || state.active.status !== "live") {
+      promoteOrClear(state, videoId, now, "offline");
+    }
+    state.lastKnown = { videoId, title, status: "offline", updated: now };
+    return null;
+  }
+
+  if (classified.phase === "missing") {
+    removeMonitored(state, videoId);
+    if (state.active && state.active.videoId === videoId) {
+      promoteOrClear(state, videoId, now, "unknown");
+      if (state.lastKnown && state.lastKnown.videoId === videoId) {
+        state.lastKnown = { videoId: null, title: "", status: null, updated: now };
+      }
+    }
+    return null;
+  }
+
+  if (classified.phase === "upload") {
+    removeMonitored(state, videoId);
+    if (state.active && state.active.videoId === videoId) promoteOrClear(state, videoId, now, "unknown");
+    if (takeClaim(state, videoId, "upload")) return { videoId, title, isLive: false };
+  }
+  return null;
+}
+
+async function deliverClaimedNotification(env, ctx, note) {
+  if (!note) return;
+  if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_KEY) {
+    await mutateYouTubeState(env, ctx, async (state) => {
+      releaseClaim(state, note.videoId, note.isLive ? "live" : "upload");
+    });
+    return;
+  }
+  let sent = false;
+  try {
+    sent = await sendYoutubeNotification(env, note.videoId, note.title, note.isLive, ctx);
+  } catch (err) {
+    console.error("OneSignal YouTube notification failed:", err);
+  }
+  if (!sent) {
+    await mutateYouTubeState(env, ctx, async (state) => {
+      releaseClaim(state, note.videoId, note.isLive ? "live" : "upload");
+    });
+  }
+}
+
+async function applyVideoSnapshots(env, ctx, videos, requestedIds, meta = {}) {
+  const byId = new Map((videos || []).filter((video) => video && video.id).map((video) => [video.id, video]));
+  const outcome = await mutateYouTubeState(env, ctx, async (state) => {
+    const now = new Date().toISOString();
+    let notify = null;
+    for (const id of requestedIds || []) {
+      const video = byId.get(id) || null;
+      const classified = video
+        ? classifyVideo(video)
+        : { phase: "missing", videoId: id, title: "" };
+      if (!classified.title && meta.fallbackTitle) classified.title = meta.fallbackTitle;
+      const note = applyClassified(state, classified, now, meta);
+      if (note) notify = note;
+    }
+    clearInflight(state, meta.eventKey);
+    rememberEvent(state, meta.eventKey);
+    if (meta.verified) state.verification = { ok: true, checkedAt: now, error: null };
+    return { notify };
+  });
+  await deliverClaimedNotification(env, ctx, outcome && outcome.notify);
+}
+
+async function recordVerificationFailure(env, ctx, errorKind) {
+  await mutateYouTubeState(env, ctx, async (state) => {
+    state.verification = {
+      ok: false,
+      checkedAt: new Date().toISOString(),
+      error: errorKind === "quota" ? "quota" : "unavailable",
+    };
+  });
+}
+
+async function recordConfirmedOffline(env, ctx) {
+  await mutateYouTubeState(env, ctx, async (state) => {
+    const now = new Date().toISOString();
+    state.monitored = [];
+    state.active = { videoId: null, title: "", status: "offline", updated: now };
+    state.verification = { ok: true, checkedAt: now, error: null };
+  });
+}
+
+async function markChannelNotLive(env, ctx) {
+  await mutateYouTubeState(env, ctx, async (state) => {
+    const now = new Date().toISOString();
+    // Live search succeeded with no on-air video. Leave monitored ids in place.
+    state.active = { videoId: null, title: "", status: "offline", updated: now };
+    state.verification = { ok: true, checkedAt: now, error: null };
+  });
+}
+
+async function storeUnverifiedVideo(env, ctx, { videoId, title, errorKind, eventKey, makeActive, channelId }) {
+  if (channelId && channelId !== SPARTAN_LIVE_CHANNEL_ID) {
+    await mutateYouTubeState(env, ctx, async (state) => {
+      clearInflight(state, eventKey);
+      rememberEvent(state, eventKey);
+    });
+    return;
+  }
+  await mutateYouTubeState(env, ctx, async (state) => {
+    const now = new Date().toISOString();
+    const name = title || "Spartan News Live";
+    upsertMonitored(state, { videoId, title: name, phase: "unverified", updated: now });
+    const noConfirmation = !state.verification || state.verification.ok == null;
+    const affectsActive = Boolean(makeActive) || (state.active && state.active.videoId === videoId) || noConfirmation;
+    if (makeActive) {
+      state.active = { videoId, title: name, status: "live", updated: now, source: "admin" };
+      state.lastKnown = { videoId, title: name, status: "live", updated: now };
+    }
+    if (affectsActive) {
+      state.verification = {
+        ok: false,
+        checkedAt: now,
+        error: errorKind === "quota" ? "quota" : "unavailable",
+      };
+    }
+    clearInflight(state, eventKey);
+    rememberEvent(state, eventKey);
+  });
+}
+
+async function claimWebhookDelivery(env, ctx, eventKey) {
+  const outcome = await mutateYouTubeState(env, ctx, async (state) => {
+    const now = Date.now();
+    state.inflight = state.inflight && typeof state.inflight === "object" ? state.inflight : {};
+    state.handledEvents = Array.isArray(state.handledEvents) ? state.handledEvents : [];
+    if (state.handledEvents.includes(eventKey)) return { claimed: false };
+    const pendingAt = Date.parse(state.inflight[eventKey] || "");
+    if (Number.isFinite(pendingAt) && now - pendingAt < 20000) return { claimed: false };
+    state.inflight[eventKey] = new Date(now).toISOString();
+    return { claimed: true };
+  });
+  return Boolean(outcome && outcome.claimed);
+}
+
+async function releaseInflight(env, ctx, eventKey) {
+  await mutateYouTubeState(env, ctx, async (state) => {
+    clearInflight(state, eventKey);
+  });
+}
+
+async function handleOtherChannelVideo(env, ctx, parsed, video, eventKey) {
+  const classified = video ? classifyVideo(video) : null;
+  const outcome = await mutateYouTubeState(env, ctx, async (state) => {
+    clearInflight(state, eventKey);
+    rememberEvent(state, eventKey);
+    if (!classified || (classified.phase !== "upload" && classified.phase !== "live")) return {};
+    const title = classified.title || parsed.title || "Spartan News video";
+    const isLive = classified.phase === "live";
+    if (takeClaim(state, classified.videoId, isLive ? "live" : "upload")) {
+      return { notify: { videoId: classified.videoId, title, isLive } };
+    }
+    return {};
+  });
+  await deliverClaimedNotification(env, ctx, outcome && outcome.notify);
+}
+
+async function discoverChannelBroadcast(env, ctx) {
+  if (!youtubeApiKey(env)) {
+    return { ok: false, status: 500, error: "Missing YOUTUBE_API_KEY in Worker env", searchCalls: 0 };
+  }
+  let searchCalls = 0;
+  const liveSearch = await youtubeSearch(env, ctx, "live");
+  searchCalls += 1;
+  if (!liveSearch.ok) {
+    return {
+      ok: false,
+      status: liveSearch.error === "quota" ? 429 : 502,
+      quotaExceeded: liveSearch.error === "quota",
+      searchCalls,
+      error: liveSearch.error === "quota"
+        ? "YouTube search quota is exhausted. Wait for the daily quota to reset, or POST {\"videoId\":\"YOUTUBE_VIDEO_ID\"} to store a broadcast without search.list."
+        : "YouTube search is temporarily unavailable. Live state was not changed. POST {\"videoId\":\"YOUTUBE_VIDEO_ID\"} to store a broadcast without search.list.",
+    };
+  }
+
+  let videoId = liveSearch.items[0] && liveSearch.items[0].id && liveSearch.items[0].id.videoId || "";
+  let title = liveSearch.items[0] && liveSearch.items[0].snippet && liveSearch.items[0].snippet.title || "Spartan News Live";
+  if (!videoId) {
+    const upcomingSearch = await youtubeSearch(env, ctx, "upcoming");
+    searchCalls += 1;
+    if (!upcomingSearch.ok) {
+      // The live search succeeded and found nothing on air. Keep any broadcasts
+      // already being monitored; an upcoming-search failure is not "channel offline".
+      await markChannelNotLive(env, ctx);
+      return { ok: true, found: false, searchCalls };
+    }
+    videoId = upcomingSearch.items[0] && upcomingSearch.items[0].id && upcomingSearch.items[0].id.videoId || "";
+    title = upcomingSearch.items[0] && upcomingSearch.items[0].snippet && upcomingSearch.items[0].snippet.title || title;
+  }
+
+  if (!videoId) {
+    await recordConfirmedOffline(env, ctx);
+    return { ok: true, found: false, searchCalls };
+  }
+
+  const info = await fetchYouTubeVideos(env, [videoId], ctx);
+  if (!info.ok) {
+    console.error("Bootstrap videos.list failed after search:", info.message);
+    await storeUnverifiedVideo(env, ctx, {
+      videoId,
+      title,
+      errorKind: info.error,
+      eventKey: `discover:${videoId}`,
+      makeActive: true,
+    });
+    return { ok: true, found: true, searchCalls };
+  }
+
+  await applyVideoSnapshots(env, ctx, info.videos, [videoId], {
+    source: "admin",
+    verified: true,
+    fallbackTitle: title,
+    observedAt: new Date().toISOString(),
+  });
+  return { ok: true, found: true, searchCalls };
+}
+
+function adminLivePayload(env, state) {
+  const payload = {
+    storage: env && env.SCHEDULE_KV ? "kv" : "cache",
+    publicStatus: publicLiveStatus(state),
+    active: state.active || null,
+    lastKnown: state.lastKnown || null,
+    monitored: state.monitored || [],
+    verification: state.verification || null,
+  };
+  if (!env || !env.SCHEDULE_KV) {
+    payload.warning = "SCHEDULE_KV is not bound. State is stored in the Cache API only and will not persist reliably.";
+  }
+  return payload;
+}
+
+async function requireAdmin(request, env, adminHeaders) {
+  if (!env.ADMIN_PASSWORD && !env.ADMIN_EMAILS) {
+    return json(
+      { error: "Admin sign-in is not configured. Set ADMIN_EMAILS or ADMIN_PASSWORD on the Worker." },
+      503,
+      adminHeaders
+    );
+  }
+  const who = await authorize(request, env);
+  if (!who) {
+    await delay(500);
+    return json({ error: "Your account is not approved to make changes." }, 401, adminHeaders);
+  }
+  return null;
+}
+
+function parseYouTubeWebhook(xmlText) {
+  const source = String(xmlText || "");
+  const deleted = source.match(/<at:deleted-entry\b[^>]*\bref="yt:video:([^"]+)"/);
+  if (!source.includes("<entry>")) {
+    return {
+      videoId: null,
+      deletedId: deleted ? deleted[1] : null,
+      title: "",
+      channelId: "",
+      updated: "",
+    };
+  }
+  const entryXml = source.slice(source.indexOf("<entry>"));
+  const videoIdMatch = entryXml.match(/<yt:videoId>(.*?)<\/yt:videoId>/);
+  const titleMatch = entryXml.match(/<title>(.*?)<\/title>/);
+  const channelMatch = entryXml.match(/<yt:channelId>(.*?)<\/yt:channelId>/);
+  const updatedMatch = entryXml.match(/<updated>(.*?)<\/updated>/);
+  return {
+    videoId: videoIdMatch ? videoIdMatch[1].trim() : null,
+    deletedId: deleted ? deleted[1] : null,
+    title: titleMatch ? decodeXml(titleMatch[1]) : "Spartan News video",
+    channelId: channelMatch ? channelMatch[1].trim() : "",
+    updated: updatedMatch ? updatedMatch[1].trim() : "",
+  };
 }
 
 async function fetchCalendarEvents(ctx) {
