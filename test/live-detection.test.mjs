@@ -124,7 +124,7 @@ function quotaResponse() {
   }, 403);
 }
 
-function videoItem(id, { title, phase, scheduledStartTime, actualStartTime, actualEndTime, channelId }) {
+function videoItem(id, { title, phase, scheduledStartTime, actualStartTime, actualEndTime, channelId, publishedAt }) {
   const item = {
     id,
     snippet: {
@@ -133,6 +133,7 @@ function videoItem(id, { title, phase, scheduledStartTime, actualStartTime, actu
       liveBroadcastContent: phase === "live" ? "live" : phase === "upcoming" ? "upcoming" : "none",
     },
   };
+  if (publishedAt) item.snippet.publishedAt = publishedAt;
   const details = {};
   if (scheduledStartTime) details.scheduledStartTime = scheduledStartTime;
   if (actualStartTime) details.actualStartTime = actualStartTime;
@@ -270,7 +271,7 @@ ${body}
 }
 
 function liveHtml(videoId) {
-  return `<!DOCTYPE html><html><body><script>{"watchEndpoint":{"videoId":"${videoId}"},"videoPrimaryInfoRenderer":{"viewCount":{"videoViewCountRenderer":{"isLive":true}}}}</script></body></html>`;
+  return `<!DOCTYPE html><html><head><link rel="canonical" href="https://www.youtube.com/watch?v=${videoId}"></head><body><script>{"watchEndpoint":{"videoId":"${videoId}"},"videoPrimaryInfoRenderer":{"viewCount":{"videoViewCountRenderer":{"isLive":true}}}}</script></body></html>`;
 }
 
 function offlineHtml() {
@@ -1050,5 +1051,265 @@ describe("YouTube live detection", { concurrency: false }, () => {
     assert.equal(videoHits().length, afterFirst, "settled feed ids are not sent to videos.list again");
     assert.equal(onesignal.length, 0);
     assertNoSearch("settled upload");
+  });
+
+  test("foreign-channel live videos are rejected and purged from stored state", async () => {
+    const foreignId = "_0j1EdGoo1Y";
+    const foreignTitle = "St Mary's vs Howard";
+    const foreignChannel = "UCBigSiouxMediaLive1";
+    const ours = "-r1qlpS06eo";
+    const oursTitle = "Girls Basketball Sparta VS FHE 12-11-2026 5:30 PM";
+
+    const poisonedOnly = createEnv();
+    const poisonedCtx = createCtx();
+    await poisonedOnly.SCHEDULE_KV.put("youtube_live_state", JSON.stringify({
+      active: { videoId: foreignId, title: foreignTitle, status: "live", updated: "2026-12-11T22:00:00Z" },
+      lastKnown: { videoId: foreignId, title: foreignTitle, status: "live", updated: "2026-12-11T22:00:00Z" },
+      monitored: [{ videoId: foreignId, title: foreignTitle, phase: "live", updated: "2026-12-11T22:00:00Z" }],
+      verification: { ok: true, checkedAt: "2026-12-11T22:00:00Z", error: null },
+      notified: { [`${foreignId}:live`]: "2026-12-11T22:00:00Z" },
+    }));
+    await poisonedOnly.SCHEDULE_KV.put("active_youtube_live_id", foreignId);
+    feeds.channel = atomFeed([]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = offlineHtml();
+    playlistItems = [];
+    remember(foreignId, videoItem(foreignId, {
+      title: foreignTitle,
+      phase: "live",
+      channelId: foreignChannel,
+      actualStartTime: "2026-12-11T23:30:00Z",
+      publishedAt: "2026-12-11T23:30:00Z",
+    }));
+
+    await runMinuteCron(poisonedOnly, poisonedCtx);
+    assert.deepEqual((await checkLive(poisonedOnly, poisonedCtx)).body, OFFLINE);
+    assert.equal(onesignal.length, 0);
+    const cleared = JSON.parse(poisonedOnly.SCHEDULE_KV.dump().youtube_live_state);
+    assert.equal(cleared.monitored.some((entry) => entry && entry.videoId === foreignId), false);
+    assert.equal(cleared.active.videoId, null);
+    assert.equal(cleared.active.status, "offline");
+    assert.equal(cleared.lastKnown.videoId, null);
+    assert.equal(poisonedOnly.SCHEDULE_KV.dump().active_youtube_live_id, undefined);
+    assertNoSearch("purge foreign live");
+
+    caches.default.forgetApi();
+    const env = createEnv();
+    const ctx = createCtx();
+    await env.SCHEDULE_KV.put("youtube_live_state", JSON.stringify({
+      active: { videoId: foreignId, title: foreignTitle, status: "live", updated: "2026-12-11T22:00:00Z" },
+      lastKnown: { videoId: foreignId, title: foreignTitle, status: "live", updated: "2026-12-11T22:00:00Z" },
+      monitored: [
+        { videoId: foreignId, title: foreignTitle, phase: "live", updated: "2026-12-11T22:00:00Z" },
+        { videoId: ours, title: oursTitle, phase: "live", updated: "2026-12-11T22:30:00Z", actualStartTime: "2026-12-11T22:30:00Z" },
+      ],
+      verification: { ok: true, checkedAt: "2026-12-11T22:00:00Z", error: null },
+    }));
+    feeds.channel = atomFeed([{ videoId: ours, title: oursTitle, updated: "2026-12-11T22:31:00Z" }]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = offlineHtml();
+    remember(ours, videoItem(ours, {
+      title: oursTitle,
+      phase: "live",
+      actualStartTime: "2026-12-11T22:30:00Z",
+      publishedAt: "2026-12-11T17:00:00Z",
+    }));
+
+    const before = onesignal.length;
+    await runMinuteCron(env, ctx);
+    assert.deepEqual((await checkLive(env, ctx)).body, {
+      isLive: true,
+      status: "live",
+      videoId: ours,
+      title: oursTitle,
+    });
+    const healed = JSON.parse(env.SCHEDULE_KV.dump().youtube_live_state);
+    assert.equal(healed.monitored.some((entry) => entry && entry.videoId === foreignId), false);
+    assert.equal(healed.monitored.some((entry) => entry && entry.videoId === ours), true);
+    assert.equal(healed.active.videoId, ours);
+    assert.equal(healed.lastKnown.videoId, ours);
+    assert.equal(env.SCHEDULE_KV.dump().active_youtube_live_id, ours);
+    assert.equal(onesignal.length, before + 1);
+    assert.equal(onesignal[onesignal.length - 1].data.videoId, ours);
+    assert.equal(onesignal.some((note) => note.data.videoId === foreignId), false);
+    assertNoSearch("heal poisoned live state");
+  });
+
+  test("channel /live HTML uses the canonical watch link, not sidebar live videos", async () => {
+    const env = createEnv();
+    const ctx = createCtx();
+    const canonicalId = "-r1qlpS06eo";
+    const title = "Girls Basketball Sparta VS FHE 12-11-2026 5:30 PM";
+    const sidebarA = "_0j1EdGoo1Y";
+    const sidebarB = "aSqeWUuQSlM";
+    feeds.channel = atomFeed([]);
+    feeds.livePlaylist = atomFeed([]);
+    playlistItems = [];
+    livePage = `<!DOCTYPE html><html><head>
+      <link rel="canonical" href="https://www.youtube.com/watch?v=${canonicalId}&amp;feature=share">
+    </head><body><script>
+      {"videoId":"${sidebarB}","isLive":true}
+      {"videoPrimaryInfoRenderer":{"videoId":"${sidebarA}"},"isLive":true}
+      {"videoId":"${sidebarA}","isLive":true}
+    </script></body></html>`;
+    remember(canonicalId, videoItem(canonicalId, {
+      title,
+      phase: "live",
+      actualStartTime: "2026-12-11T22:30:00Z",
+    }));
+    remember(sidebarA, videoItem(sidebarA, {
+      title: "St Mary's vs Howard",
+      phase: "live",
+      channelId: "UCBigSiouxMediaLive1",
+      actualStartTime: "2026-12-11T23:45:00Z",
+    }));
+    remember(sidebarB, videoItem(sidebarB, {
+      title: "Other recommended live",
+      phase: "live",
+      channelId: "UCRecommendedLive1",
+      actualStartTime: "2026-12-11T23:50:00Z",
+    }));
+
+    await runMinuteCron(env, ctx);
+    const listed = videoHits().map((url) => new URL(url).searchParams.get("id") || "");
+    assert.equal(listed.some((id) => id.split(",").includes(canonicalId)), true);
+    assert.equal(listed.some((id) => id.split(",").includes(sidebarA)), false);
+    assert.equal(listed.some((id) => id.split(",").includes(sidebarB)), false);
+    assert.deepEqual((await checkLive(env, ctx)).body, {
+      isLive: true,
+      status: "live",
+      videoId: canonicalId,
+      title,
+    });
+    const stored = JSON.parse(env.SCHEDULE_KV.dump().youtube_live_state);
+    assert.equal(stored.monitored.some((entry) => entry && (entry.videoId === sidebarA || entry.videoId === sidebarB)), false);
+    assertNoSearch("canonical live page");
+
+    globalThis.caches = { default: new MemoryCache() };
+    const quiet = createEnv();
+    const quietCtx = createCtx();
+    feeds.channel = atomFeed([]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = `<!DOCTYPE html><html><head>
+      <link rel="canonical" href="https://www.youtube.com/channel/${CHANNEL}">
+    </head><body><script>
+      {"videoPrimaryInfoRenderer":{"videoId":"${sidebarA}"},"isLive":true}
+      {"videoId":"${sidebarB}","isLive":true}
+    </script></body></html>`;
+    const callsBefore = calls.length;
+    await runMinuteCron(quiet, quietCtx);
+    const during = calls.slice(callsBefore);
+    assert.equal(videoHits(during).some((url) => url.includes(sidebarA) || url.includes(sidebarB)), false);
+    assert.deepEqual((await checkLive(quiet, quietCtx)).body, {
+      isLive: null,
+      status: "unknown",
+      stale: true,
+      videoId: null,
+      title: "",
+    });
+    assert.equal(onesignal.some((note) => note.data.videoId === sidebarA || note.data.videoId === sidebarB), false);
+    assertNoSearch("sidebar live without a watch canonical");
+  });
+
+  test("simultaneous Spartan livestreams resolve to the most recent start", async () => {
+    const newer = "-r1qlpS06eo";
+    const older = "olderLive01";
+    const newerTitle = "Girls Basketball Sparta VS FHE 12-11-2026 5:30 PM";
+    const olderTitle = "Earlier Spartan Broadcast";
+    const env = createEnv();
+    const ctx = createCtx();
+    feeds.channel = atomFeed([
+      { videoId: newer, title: newerTitle, updated: "2026-12-11T22:31:00Z" },
+      { videoId: older, title: olderTitle, updated: "2026-12-11T18:05:00Z" },
+    ]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = offlineHtml();
+    playlistItems = [];
+    remember(newer, videoItem(newer, {
+      title: newerTitle,
+      phase: "live",
+      actualStartTime: "2026-12-11T22:30:00Z",
+      publishedAt: "2026-12-10T12:00:00Z",
+    }));
+    remember(older, videoItem(older, {
+      title: olderTitle,
+      phase: "live",
+      actualStartTime: "2026-12-11T18:00:00Z",
+      publishedAt: "2026-12-11T17:00:00Z",
+    }));
+
+    await runMinuteCron(env, ctx);
+    const listed = videoHits().map((url) => new URL(url).searchParams.get("id") || "");
+    assert.ok(listed.some((id) => id === `${newer},${older}`), "older stream is processed last");
+    assert.deepEqual((await checkLive(env, ctx)).body, {
+      isLive: true,
+      status: "live",
+      videoId: newer,
+      title: newerTitle,
+    });
+    const stored = JSON.parse(env.SCHEDULE_KV.dump().youtube_live_state);
+    assert.equal(stored.active.videoId, newer);
+    assert.equal(stored.lastKnown.videoId, newer);
+    assert.equal(stored.monitored.filter((entry) => entry && entry.phase === "live").length, 2);
+
+    await runMinuteCron(env, ctx);
+    assert.equal((await checkLive(env, ctx)).body.videoId, newer);
+    assert.equal(onesignal.length, 1);
+    assertNoSearch("simultaneous lives");
+
+    caches.default.forgetApi();
+    const publishedEnv = createEnv();
+    const publishedCtx = createCtx();
+    const firstId = "firstLive01";
+    const secondId = "secondLive1";
+    feeds.channel = atomFeed([
+      { videoId: secondId, title: "Later published", updated: "2026-12-11T22:00:00Z" },
+      { videoId: firstId, title: "Earlier published", updated: "2026-12-11T21:00:00Z" },
+    ]);
+    feeds.livePlaylist = atomFeed([]);
+    remember(secondId, videoItem(secondId, {
+      title: "Later published",
+      phase: "live",
+      actualStartTime: "2026-12-11T22:00:00Z",
+      publishedAt: "2026-12-11T21:30:00Z",
+    }));
+    remember(firstId, videoItem(firstId, {
+      title: "Earlier published",
+      phase: "live",
+      actualStartTime: "2026-12-11T22:00:00Z",
+      publishedAt: "2026-12-11T18:00:00Z",
+    }));
+    await runMinuteCron(publishedEnv, publishedCtx);
+    const publishedOrder = videoHits().map((url) => new URL(url).searchParams.get("id") || "");
+    assert.ok(publishedOrder.some((id) => id === `${secondId},${firstId}`), "earlier published stream is processed last");
+    assert.equal((await checkLive(publishedEnv, publishedCtx)).body.videoId, secondId);
+
+    caches.default.forgetApi();
+    const tiedEnv = createEnv();
+    const tiedCtx = createCtx();
+    const lowId = "aaaaaaaaaaa";
+    const highId = "bbbbbbbbbbb";
+    feeds.channel = atomFeed([
+      { videoId: lowId, title: "Low id", updated: "2026-12-11T22:00:00Z" },
+      { videoId: highId, title: "High id", updated: "2026-12-11T22:00:00Z" },
+    ]);
+    remember(lowId, videoItem(lowId, {
+      title: "Low id",
+      phase: "live",
+      actualStartTime: "2026-12-11T22:00:00Z",
+      publishedAt: "2026-12-11T21:00:00Z",
+    }));
+    remember(highId, videoItem(highId, {
+      title: "High id",
+      phase: "live",
+      actualStartTime: "2026-12-11T22:00:00Z",
+      publishedAt: "2026-12-11T21:00:00Z",
+    }));
+    await runMinuteCron(tiedEnv, tiedCtx);
+    const tiedOrder = videoHits().map((url) => new URL(url).searchParams.get("id") || "");
+    assert.ok(tiedOrder.some((id) => id === `${lowId},${highId}`), "high id is processed last");
+    assert.equal((await checkLive(tiedEnv, tiedCtx)).body.videoId, lowId);
+    assert.equal((await checkLive(tiedEnv, tiedCtx)).body.title, "Low id");
+    assertNoSearch("live tie breakers");
   });
 });
