@@ -597,9 +597,11 @@ async function refreshHudlLiveActivities(env, ctx) {
 async function refreshYouTubeLiveNotification(env, ctx) {
   try {
     // search.list stays on the admin bootstrap endpoint (100 units). This path
-    // uses the Atom feeds (0), the channel /live page (0), a throttled uploads
-    // playlist scan (1 unit / 2 min), and one videos.list batch (1 unit) only
-    // when a monitored or new id actually needs a live/upcoming check.
+    // uses the Atom feeds (0), the channel /live page canonical URL or redirect
+    // (0), a throttled uploads playlist scan (1 unit / 2 min), and one videos.list
+    // batch (1 unit) only when a monitored or new id actually needs a check.
+    // Sidebar video ids in the /live HTML are ignored. videos.list rows from any
+    // other channel are dropped, including ones already stored in SCHEDULE_KV.
     const [state, channelFeed, liveFeed, livePage, playlist] = await Promise.all([
       readYouTubeState(env),
       fetchFeedEntries(
@@ -760,16 +762,29 @@ function mergeDiscoveryEntries(lists) {
   return merged;
 }
 
+function decodeHtmlAttr(value) {
+  return String(value || "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">");
+}
+
 function extractLiveVideoIdFromHtml(html) {
-  const source = String(html || "").replace(/\\"/g, '"');
-  const primary = source.indexOf('"videoPrimaryInfoRenderer"');
-  if (primary < 0) return null;
-  const liveIdx = source.indexOf('"isLive":true', primary);
-  if (liveIdx < 0 || liveIdx - primary > 12000) return null;
-  const region = source.slice(Math.max(0, primary - 4000), liveIdx);
-  const matches = [...region.matchAll(/"videoId":"([A-Za-z0-9_-]{11})"/g)];
-  if (!matches.length) return null;
-  return matches[matches.length - 1][1];
+  // The channel /live response is either a redirect to the watch page or the
+  // watch page itself. Recommended and sidebar videos in that HTML also carry
+  // "videoId" and "isLive", so the only safe id is the page's own canonical
+  // watch URL. A channel canonical (nothing on air) yields no video id.
+  const source = String(html || "");
+  const tags = source.match(/<link\b[^>]*>/gi) || [];
+  for (const tag of tags) {
+    if (!/\brel\s*=\s*(["']?)canonical\1/i.test(tag)) continue;
+    const hrefMatch = tag.match(/\bhref\s*=\s*(["'])([^"']+)\1/i);
+    if (!hrefMatch) return null;
+    return videoIdFromLocation(decodeHtmlAttr(hrefMatch[2]));
+  }
+  return null;
 }
 
 function videoIdFromLocation(location) {
@@ -1094,10 +1109,11 @@ function classifyVideo(video) {
   const base = {
     videoId: video && video.id,
     title: video && video.snippet && video.snippet.title || "",
-    channelId: video && video.snippet && video.snippet.channelId || "",
+    channelId: String(video && video.snippet && video.snippet.channelId || "").trim(),
     scheduledStartTime: details && details.scheduledStartTime || null,
     actualStartTime: details && details.actualStartTime || null,
     actualEndTime: details && details.actualEndTime || null,
+    publishedAt: video && video.snippet && video.snippet.publishedAt || null,
   };
   if (details && details.actualEndTime) return { ...base, phase: "ended" };
   if (live === "live" || (details && details.actualStartTime)) return { ...base, phase: "live" };
@@ -1421,11 +1437,49 @@ function removeMonitored(state, videoId) {
   state.monitored = (state.monitored || []).filter((item) => item && item.videoId !== videoId);
 }
 
+function isForeignChannel(channelId) {
+  return typeof channelId === "string" && channelId !== "" && channelId !== SPARTAN_LIVE_CHANNEL_ID;
+}
+
+function compareRecentIso(left, right) {
+  const a = typeof left === "string" ? left : "";
+  const b = typeof right === "string" ? right : "";
+  if (a === b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  return a > b ? -1 : 1;
+}
+
+function compareLiveCandidates(a, b) {
+  const byStart = compareRecentIso(a && a.actualStartTime, b && b.actualStartTime);
+  if (byStart) return byStart;
+  const byPublished = compareRecentIso(a && a.publishedAt, b && b.publishedAt);
+  if (byPublished) return byPublished;
+  return String(a && a.videoId || "").localeCompare(String(b && b.videoId || ""));
+}
+
+function selectLiveWinner(state, exceptId) {
+  const lives = [];
+  for (const entry of (state && state.monitored) || []) {
+    if (!entry || entry.phase !== "live" || !entry.videoId) continue;
+    if (exceptId && entry.videoId === exceptId) continue;
+    if (isForeignChannel(entry.channelId)) continue;
+    lives.push(entry);
+  }
+  if (!lives.length) return null;
+  lives.sort(compareLiveCandidates);
+  return lives[0];
+}
+
+function liveSlot(entry, now) {
+  return { videoId: entry.videoId, title: entry.title || "", status: "live", updated: now };
+}
+
 function promoteOrClear(state, videoId, now, fallbackStatus) {
-  const other = (state.monitored || []).find((entry) => entry && entry.phase === "live" && entry.videoId !== videoId);
-  if (other) {
-    state.active = { videoId: other.videoId, title: other.title || "", status: "live", updated: now };
-    state.lastKnown = { videoId: other.videoId, title: other.title || "", status: "live", updated: now };
+  const winner = selectLiveWinner(state, videoId);
+  if (winner) {
+    state.active = liveSlot(winner, now);
+    state.lastKnown = liveSlot(winner, now);
     return;
   }
   state.active = {
@@ -1434,6 +1488,45 @@ function promoteOrClear(state, videoId, now, fallbackStatus) {
     status: fallbackStatus === "unknown" ? "unknown" : "offline",
     updated: now,
   };
+}
+
+function forgetForeignVideo(state, videoId, now) {
+  if (!videoId) return;
+  removeMonitored(state, videoId);
+  if (state.observations && state.observations[videoId]) delete state.observations[videoId];
+  const winner = selectLiveWinner(state);
+  if (state.active && state.active.videoId === videoId) {
+    state.active = winner
+      ? liveSlot(winner, now)
+      : { videoId: null, title: "", status: "offline", updated: now };
+  }
+  if (state.lastKnown && state.lastKnown.videoId === videoId) {
+    state.lastKnown = winner
+      ? liveSlot(winner, now)
+      : { videoId: null, title: "", status: null, updated: now };
+  }
+}
+
+function purgeStoredForeignVideos(state, now) {
+  const ids = [];
+  for (const entry of state.monitored || []) {
+    if (entry && isForeignChannel(entry.channelId) && entry.videoId && !ids.includes(entry.videoId)) {
+      ids.push(entry.videoId);
+    }
+  }
+  for (const slot of [state.active, state.lastKnown]) {
+    if (slot && isForeignChannel(slot.channelId) && slot.videoId && !ids.includes(slot.videoId)) {
+      ids.push(slot.videoId);
+    }
+  }
+  for (const id of ids) forgetForeignVideo(state, id, now);
+}
+
+function reconcileLiveWinner(state, now) {
+  const winner = selectLiveWinner(state);
+  if (!winner) return;
+  state.active = liveSlot(winner, now);
+  state.lastKnown = liveSlot(winner, now);
 }
 
 function takeClaim(state, videoId, kind) {
@@ -1484,6 +1577,10 @@ function noteObservation(state, videoId, phase, observedAt) {
 function applyClassified(state, classified, now, meta) {
   const videoId = classified.videoId;
   if (!videoId) return null;
+  if (isForeignChannel(classified.channelId)) {
+    forgetForeignVideo(state, videoId, now);
+    return null;
+  }
   const observedAt = meta && meta.observedAt || now;
   if (!noteObservation(state, videoId, classified.phase, observedAt)) return null;
   const passive = Boolean(meta && Array.isArray(meta.passiveIds) && meta.passiveIds.includes(videoId));
@@ -1497,7 +1594,10 @@ function applyClassified(state, classified, now, meta) {
       title,
       phase: "live",
       updated: now,
+      channelId: classified.channelId || null,
       scheduledStartTime: classified.scheduledStartTime || null,
+      actualStartTime: classified.actualStartTime || null,
+      publishedAt: classified.publishedAt || null,
     });
     if (takeClaim(state, videoId, "live")) return { videoId, title, isLive: true };
     return null;
@@ -1574,6 +1674,7 @@ async function applyVideoSnapshots(env, ctx, videos, requestedIds, meta = {}) {
   const byId = new Map((videos || []).filter((video) => video && video.id).map((video) => [video.id, video]));
   const outcome = await mutateYouTubeState(env, ctx, async (state) => {
     const now = new Date().toISOString();
+    purgeStoredForeignVideos(state, now);
     let notify = null;
     for (const id of requestedIds || []) {
       const video = byId.get(id) || null;
@@ -1584,6 +1685,7 @@ async function applyVideoSnapshots(env, ctx, videos, requestedIds, meta = {}) {
       const note = applyClassified(state, classified, now, meta);
       if (note) notify = note;
     }
+    reconcileLiveWinner(state, now);
     clearInflight(state, meta.eventKey);
     rememberEvent(state, meta.eventKey);
     rememberFeedSeen(state, meta.feedSeen, requestedIds);
