@@ -37,10 +37,11 @@ export default {
     const tasks = [
       refreshHudlLiveActivities(env, ctx),
       ensureYoutubeWebhookSubscriptions(env, ctx),
+      // Both crons run every minute at :00/:15/:30/:45 and the every-minute cron
+      // runs the rest. Discovery has to run on each so a missed PubSub push is
+      // caught within a minute or two, not on the next quarter-hour.
+      refreshYouTubeLiveNotification(env, ctx),
     ];
-    // PubSub updates KV through videos.list. The 15-minute cron rechecks stored ids only.
-    // search.list is reserved for the explicit admin bootstrap endpoint.
-    if (event.cron === "*/15 * * * *") tasks.push(refreshYouTubeLiveNotification(env, ctx));
     ctx.waitUntil(Promise.all(tasks));
   },
 
@@ -595,10 +596,48 @@ async function refreshHudlLiveActivities(env, ctx) {
 
 async function refreshYouTubeLiveNotification(env, ctx) {
   try {
-    const state = await readYouTubeState(env);
-    const ids = idsToVerify(state);
-    // No stored broadcast: do not discover with search.list. Bootstrap does that.
+    // search.list stays on the admin bootstrap endpoint (100 units). This path
+    // uses the Atom feeds (0), the channel /live page (0), a throttled uploads
+    // playlist scan (1 unit / 2 min), and one videos.list batch (1 unit) only
+    // when a monitored or new id actually needs a live/upcoming check.
+    const [state, channelFeed, liveFeed, livePage, playlist] = await Promise.all([
+      readYouTubeState(env),
+      fetchFeedEntries(
+        `https://www.youtube.com/feeds/videos.xml?channel_id=${SPARTAN_LIVE_CHANNEL_ID}`,
+        "rss-channel",
+        ctx,
+      ),
+      fetchFeedEntries(
+        `https://www.youtube.com/feeds/videos.xml?playlist_id=UULV${SPARTAN_LIVE_CHANNEL_ID.slice(2)}`,
+        "rss-live-playlist",
+        ctx,
+      ),
+      fetchLivePageCandidate(ctx),
+      fetchUploadsPlaylistEntries(env, ctx),
+    ]);
+
+    const entries = mergeDiscoveryEntries([
+      ...channelFeed.entries,
+      ...liveFeed.entries,
+      ...playlist.entries,
+      ...(livePage.videoId ? [{
+        videoId: livePage.videoId,
+        title: "",
+        updated: "",
+        source: "live-page",
+        force: true,
+      }] : []),
+    ]);
+    const ids = idsToCheck(state, entries);
     if (!ids.length) return;
+
+    console.log(JSON.stringify({
+      message: "youtube_live_check",
+      ids,
+      rss: channelFeed.ok || liveFeed.ok,
+      livePage: livePage.videoId || null,
+      playlist: playlist.entries.length,
+    }));
 
     const info = await fetchYouTubeVideos(env, ids, ctx);
     if (!info.ok) {
@@ -606,10 +645,24 @@ async function refreshYouTubeLiveNotification(env, ctx) {
       await recordVerificationFailure(env, ctx, info.error);
       return;
     }
+
+    const known = new Set(idsToVerify(state));
+    if (state.active && state.active.videoId) known.add(state.active.videoId);
+    const feedSeen = {};
+    for (const entry of entries) {
+      if (entry.updated) feedSeen[entry.videoId] = entry.updated;
+    }
     await applyVideoSnapshots(env, ctx, info.videos, ids, {
       source: "cron",
       verified: true,
       observedAt: new Date().toISOString(),
+      // Cron discovery walks recent uploads. Notify for livestreams only;
+      // a webhook still announces a genuine new upload.
+      suppressUploadNotifications: true,
+      // An old VOD in the feed is not evidence the channel is offline, and it
+      // must not clear a broadcast this same check just marked live.
+      passiveIds: ids.filter((id) => !known.has(id)),
+      feedSeen,
     });
   } catch (err) {
     console.error("Scheduled YouTube live notification check failed:", err);
@@ -621,6 +674,263 @@ async function refreshYouTubeLiveNotification(env, ctx) {
   }
 }
 
+async function fetchFeedEntries(url, cacheId, ctx) {
+  try {
+    const result = await fetchTextCached(url, cacheId, 50, ctx, {
+      accept: "application/atom+xml, text/xml, */*",
+    });
+    if (!result.ok) {
+      console.error(`YouTube feed ${cacheId} failed (${result.status})`);
+      return { ok: false, entries: [] };
+    }
+    return { ok: true, entries: parseVideoFeed(result.text) };
+  } catch (err) {
+    console.error(`YouTube feed ${cacheId} failed:`, err);
+    return { ok: false, entries: [] };
+  }
+}
+
+async function fetchTextCached(url, cacheId, maxAgeSeconds, ctx, options = {}) {
+  const cache = caches.default;
+  const cacheKey = new Request(`https://shsnews.live/__youtube_cache/${encodeURIComponent(cacheId)}`);
+  if (maxAgeSeconds > 0) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return { ok: true, status: 200, text: await cached.text() };
+  }
+
+  const response = await fetch(url, {
+    headers: {
+      Accept: options.accept || "*/*",
+      "Accept-Language": "en-US,en;q=0.9",
+      "User-Agent": "Mozilla/5.0 (compatible; SpartanNewsLiveCheck/1.0; +https://shsnews.live)",
+    },
+  });
+  const text = await response.text();
+  if (!response.ok) return { ok: false, status: response.status, text };
+  if (maxAgeSeconds > 0) {
+    ctx.waitUntil(cache.put(cacheKey, new Response(text, {
+      headers: {
+        "Content-Type": response.headers.get("Content-Type") || "text/plain",
+        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
+      },
+    })));
+  }
+  return { ok: true, status: response.status, text };
+}
+
+function parseVideoFeed(xmlText) {
+  const source = String(xmlText || "");
+  const entries = [];
+  const entryRe = /<entry\b[\s\S]*?<\/entry>/g;
+  let match;
+  while ((match = entryRe.exec(source))) {
+    const entry = match[0];
+    const videoId = ((entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/) || [])[1] || "").trim();
+    if (!YOUTUBE_VIDEO_ID_RE.test(videoId)) continue;
+    const channelId = ((entry.match(/<yt:channelId>([^<]+)<\/yt:channelId>/) || [])[1] || "").trim();
+    if (channelId && channelId !== SPARTAN_LIVE_CHANNEL_ID) continue;
+    const updated = ((entry.match(/<updated>([^<]+)<\/updated>/) || [])[1] || "").trim();
+    const published = ((entry.match(/<published>([^<]+)<\/published>/) || [])[1] || "").trim();
+    const title = decodeXml(((entry.match(/<title>([^<]*)<\/title>/) || [])[1] || "").trim());
+    entries.push({
+      videoId,
+      title,
+      updated: updated || published || "known",
+      source: "rss",
+      force: false,
+    });
+  }
+  return entries;
+}
+
+function mergeDiscoveryEntries(lists) {
+  const merged = [];
+  for (const entry of lists) {
+    if (!entry || !YOUTUBE_VIDEO_ID_RE.test(entry.videoId || "")) continue;
+    const existing = merged.find((item) => item.videoId === entry.videoId);
+    if (!existing) {
+      merged.push({ ...entry });
+      continue;
+    }
+    if (entry.force) existing.force = true;
+    if (entry.title && !existing.title) existing.title = entry.title;
+    if (entry.updated && (!existing.updated || entry.updated > existing.updated)) existing.updated = entry.updated;
+    if (entry.source === "live-page") existing.source = "live-page";
+  }
+  return merged;
+}
+
+function extractLiveVideoIdFromHtml(html) {
+  const source = String(html || "").replace(/\\"/g, '"');
+  const primary = source.indexOf('"videoPrimaryInfoRenderer"');
+  if (primary < 0) return null;
+  const liveIdx = source.indexOf('"isLive":true', primary);
+  if (liveIdx < 0 || liveIdx - primary > 12000) return null;
+  const region = source.slice(Math.max(0, primary - 4000), liveIdx);
+  const matches = [...region.matchAll(/"videoId":"([A-Za-z0-9_-]{11})"/g)];
+  if (!matches.length) return null;
+  return matches[matches.length - 1][1];
+}
+
+function videoIdFromLocation(location) {
+  const value = String(location || "");
+  if (!value || /consent\.youtube\.com/i.test(value)) return null;
+  try {
+    const url = new URL(value, "https://www.youtube.com");
+    const host = url.hostname.replace(/^www\./, "");
+    if (host !== "youtube.com" && host !== "youtu.be" && host !== "m.youtube.com") return null;
+    const fromQuery = url.searchParams.get("v") || "";
+    if (YOUTUBE_VIDEO_ID_RE.test(fromQuery)) return fromQuery;
+    if (host === "youtu.be") {
+      const shortId = url.pathname.replace(/^\//, "").slice(0, 11);
+      if (YOUTUBE_VIDEO_ID_RE.test(shortId)) return shortId;
+    }
+  } catch {
+    const match = value.match(/[?&]v=([A-Za-z0-9_-]{11})/);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+async function readLimitedText(response, maxChars) {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const text = await response.text();
+    return text.length > maxChars ? text.slice(0, maxChars) : text;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let out = "";
+  try {
+    while (out.length < maxChars) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out += decoder.decode(value, { stream: true });
+    }
+    out += decoder.decode();
+  } finally {
+    try { await reader.cancel(); } catch { /* the rest of the page is not needed */ }
+  }
+  return out.length > maxChars ? out.slice(0, maxChars) : out;
+}
+
+async function fetchLivePageCandidate(ctx) {
+  const cache = caches.default;
+  const cacheKey = new Request("https://shsnews.live/__youtube_cache/live-page-id");
+  try {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const body = await cached.json();
+      return { videoId: body && body.videoId || null };
+    }
+  } catch (err) {
+    console.error("YouTube /live cache read failed:", err);
+  }
+
+  try {
+    const response = await fetch(`https://www.youtube.com/channel/${SPARTAN_LIVE_CHANNEL_ID}/live`, {
+      redirect: "manual",
+      headers: {
+        Accept: "text/html",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": "Mozilla/5.0 (compatible; SpartanNewsLiveCheck/1.0; +https://shsnews.live)",
+      },
+    });
+    let videoId = null;
+    if (response.status >= 300 && response.status < 400) {
+      videoId = videoIdFromLocation(response.headers.get("Location"));
+    } else if (response.ok) {
+      const html = await readLimitedText(response, 2_000_000);
+      videoId = extractLiveVideoIdFromHtml(html);
+    } else {
+      console.error(`YouTube /live page check failed (${response.status})`);
+      return { videoId: null };
+    }
+    const payload = { videoId: videoId || null };
+    ctx.waitUntil(cache.put(cacheKey, new Response(JSON.stringify(payload), {
+      headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=50" },
+    })));
+    return payload;
+  } catch (err) {
+    console.error("YouTube /live page check failed:", err);
+    return { videoId: null };
+  }
+}
+
+async function fetchUploadsPlaylistEntries(env, ctx) {
+  const apiKey = youtubeApiKey(env);
+  if (!apiKey) return { ok: false, entries: [] };
+  const cache = caches.default;
+  const recent = new Request("https://shsnews.live/__youtube_cache/playlist-scan");
+  const quotaHold = new Request("https://shsnews.live/__youtube_cache/playlist-quota");
+  try {
+    if (await cache.match(recent) || await cache.match(quotaHold)) return { ok: true, entries: [] };
+  } catch (err) {
+    console.error("Uploads playlist scan marker read failed:", err);
+  }
+
+  try {
+    const url = new URL("https://www.googleapis.com/youtube/v3/playlistItems");
+    url.search = new URLSearchParams({
+      part: "snippet",
+      playlistId: `UU${SPARTAN_LIVE_CHANNEL_ID.slice(2)}`,
+      maxResults: "15",
+      key: apiKey,
+    }).toString();
+    const data = await fetchYouTubeApiJson(url.toString(), "uploads-playlist", 0, ctx, { cacheable: false });
+    ctx.waitUntil(cache.put(recent, new Response("ok", {
+      headers: { "Cache-Control": "public, max-age=90" },
+    })));
+    const entries = [];
+    for (const item of data.items || []) {
+      const snippet = item && item.snippet || {};
+      const videoId = snippet.resourceId && snippet.resourceId.videoId;
+      if (!YOUTUBE_VIDEO_ID_RE.test(videoId || "")) continue;
+      const channelId = snippet.videoOwnerChannelId || snippet.channelId || "";
+      if (channelId && channelId !== SPARTAN_LIVE_CHANNEL_ID) continue;
+      entries.push({
+        videoId,
+        title: snippet.title || "",
+        updated: snippet.publishedAt || "known",
+        source: "playlist",
+        force: false,
+      });
+    }
+    return { ok: true, entries };
+  } catch (err) {
+    const kind = classifyYouTubeError(err);
+    console.error("Uploads playlist scan failed:", err && err.message || err);
+    const holdSeconds = kind === "quota" ? 6 * 60 * 60 : 90;
+    const holdKey = kind === "quota" ? quotaHold : recent;
+    ctx.waitUntil(cache.put(holdKey, new Response(kind, {
+      headers: { "Cache-Control": `public, max-age=${holdSeconds}` },
+    })));
+    return { ok: false, entries: [], error: kind };
+  }
+}
+
+function idsToCheck(state, entries) {
+  const ids = [];
+  const push = (id) => {
+    if (id && YOUTUBE_VIDEO_ID_RE.test(id) && !ids.includes(id)) ids.push(id);
+  };
+  for (const id of idsToVerify(state)) push(id);
+  const feedSeen = state && state.feedSeen || {};
+  const observations = state && state.observations || {};
+  for (const entry of entries || []) {
+    if (!entry || !entry.videoId) continue;
+    if (entry.force) {
+      push(entry.videoId);
+      continue;
+    }
+    const phase = observations[entry.videoId] && observations[entry.videoId].phase;
+    const settled = phase === "upload" || phase === "ended" || phase === "missing";
+    const seen = feedSeen[entry.videoId];
+    if (settled && seen && entry.updated && seen === entry.updated) continue;
+    push(entry.videoId);
+  }
+  return ids.slice(0, 50);
+}
+
 async function ensureYoutubeWebhookSubscriptions(env, ctx) {
   const apiKey = env.YOUTUBE_API_KEY || env.VITE_YOUTUBE_API_KEY;
   if (!apiKey) return;
@@ -628,6 +938,8 @@ async function ensureYoutubeWebhookSubscriptions(env, ctx) {
   const subscriptionMarker = new Request("https://shsnews.live/__youtube_webhook/subscription-renewal");
   if (await cache.match(subscriptionMarker)) return;
 
+  const channelIds = new Set([SPARTAN_LIVE_CHANNEL_ID]);
+  let lookedUpDaily = false;
   try {
     const channelsUrl = new URL("https://www.googleapis.com/youtube/v3/channels");
     channelsUrl.search = new URLSearchParams({
@@ -636,33 +948,55 @@ async function ensureYoutubeWebhookSubscriptions(env, ctx) {
       key: apiKey,
     }).toString();
     const channels = await fetchYouTubeApiJson(channelsUrl.toString(), "daily-channel-id", 3600, ctx);
-    const channelIds = [...new Set([
-      SPARTAN_LIVE_CHANNEL_ID,
-      ...(channels.items || []).map(channel => channel.id).filter(Boolean),
-    ])];
-
-    for (const channelId of channelIds) {
-      const form = new URLSearchParams({
-        "hub.mode": "subscribe",
-        "hub.topic": `https://www.youtube.com/xml/feeds/videos.xml?channel_id=${channelId}`,
-        "hub.callback": YOUTUBE_WEBHOOK_CALLBACK,
-        "hub.verify": "async",
-        "hub.lease_seconds": "604800",
-      });
-      const response = await fetch("https://pubsubhubbub.appspot.com/subscribe", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: form,
-      });
-      if (!response.ok) throw new Error(`YouTube feed subscription failed (${response.status}).`);
+    lookedUpDaily = true;
+    for (const channel of channels.items || []) {
+      if (channel && channel.id) channelIds.add(channel.id);
     }
+  } catch (err) {
+    // The live channel id is constant. A failed daily-channel lookup must not
+    // skip renewing the subscription that tells us a broadcast started.
+    console.error("Daily channel lookup failed; renewing the live channel subscription anyway:", err);
+  }
 
+  try {
+    let liveOk = false;
+    let extrasOk = true;
+    for (const channelId of channelIds) {
+      const ok = await subscribeYouTubeFeed(channelId);
+      if (channelId === SPARTAN_LIVE_CHANNEL_ID) liveOk = ok;
+      else if (!ok) extrasOk = false;
+    }
+    if (!liveOk) return;
+    // Full success can wait out most of the 7-day hub lease. A partial renewal
+    // retries within an hour without resubscribing on every cron run.
+    const ttl = lookedUpDaily && extrasOk ? 432000 : 3600;
     ctx.waitUntil(cache.put(subscriptionMarker, new Response("subscribed", {
-      headers: { "Cache-Control": "public, max-age=432000" },
+      headers: { "Cache-Control": `public, max-age=${ttl}` },
     })));
   } catch (err) {
     console.error("YouTube PubSub subscription renewal failed:", err);
   }
+}
+
+async function subscribeYouTubeFeed(channelId) {
+  const form = new URLSearchParams({
+    "hub.mode": "subscribe",
+    "hub.topic": `https://www.youtube.com/xml/feeds/videos.xml?channel_id=${channelId}`,
+    "hub.callback": YOUTUBE_WEBHOOK_CALLBACK,
+    "hub.verify": "async",
+    "hub.lease_seconds": "604800",
+  });
+  const response = await fetch("https://pubsubhubbub.appspot.com/subscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form,
+  });
+  try { await response.body?.cancel(); } catch { /* hub response body is unused */ }
+  if (!response.ok) {
+    console.error(`YouTube feed subscription failed for ${channelId} (${response.status}).`);
+    return false;
+  }
+  return true;
 }
 
 async function sendYoutubeNotification(env, videoId, title, isLive, ctx) {
@@ -782,6 +1116,7 @@ function emptyYouTubeState() {
     handledEvents: [],
     inflight: {},
     observations: {},
+    feedSeen: {},
   };
 }
 
@@ -797,6 +1132,13 @@ function normalizeYouTubeState(raw) {
   state.handledEvents = Array.isArray(raw.handledEvents) ? raw.handledEvents.slice(-100) : [];
   state.inflight = raw.inflight && typeof raw.inflight === "object" && !Array.isArray(raw.inflight) ? { ...raw.inflight } : {};
   state.observations = raw.observations && typeof raw.observations === "object" && !Array.isArray(raw.observations) ? { ...raw.observations } : {};
+  if (raw.feedSeen && typeof raw.feedSeen === "object" && !Array.isArray(raw.feedSeen)) {
+    for (const [id, stamp] of Object.entries(raw.feedSeen)) {
+      if (YOUTUBE_VIDEO_ID_RE.test(id) && typeof stamp === "string" && stamp) {
+        state.feedSeen[id] = stamp.slice(0, 64);
+      }
+    }
+  }
   return state;
 }
 
@@ -1055,6 +1397,20 @@ async function mutateYouTubeState(env, ctx, build) {
   return run();
 }
 
+function rememberFeedSeen(state, feedSeen, ids) {
+  if (!feedSeen || typeof feedSeen !== "object") return;
+  state.feedSeen = state.feedSeen && typeof state.feedSeen === "object" ? state.feedSeen : {};
+  for (const id of ids || []) {
+    const stamp = feedSeen[id];
+    if (typeof stamp === "string" && stamp && YOUTUBE_VIDEO_ID_RE.test(id)) state.feedSeen[id] = stamp.slice(0, 64);
+  }
+  const keys = Object.keys(state.feedSeen);
+  if (keys.length > 40) {
+    keys.sort((a, b) => String(state.feedSeen[a]).localeCompare(String(state.feedSeen[b])));
+    for (const key of keys.slice(0, keys.length - 40)) delete state.feedSeen[key];
+  }
+}
+
 function upsertMonitored(state, entry) {
   state.monitored = (state.monitored || []).filter((item) => item && item.videoId !== entry.videoId);
   state.monitored.push(entry);
@@ -1130,6 +1486,7 @@ function applyClassified(state, classified, now, meta) {
   if (!videoId) return null;
   const observedAt = meta && meta.observedAt || now;
   if (!noteObservation(state, videoId, classified.phase, observedAt)) return null;
+  const passive = Boolean(meta && Array.isArray(meta.passiveIds) && meta.passiveIds.includes(videoId));
 
   const title = classified.title || (meta && meta.fallbackTitle) || "Spartan News video";
   if (classified.phase === "live") {
@@ -1163,6 +1520,7 @@ function applyClassified(state, classified, now, meta) {
 
   if (classified.phase === "ended") {
     removeMonitored(state, videoId);
+    if (passive && !(state.active && state.active.videoId === videoId)) return null;
     if (!state.active || state.active.videoId === videoId || state.active.status !== "live") {
       promoteOrClear(state, videoId, now, "offline");
     }
@@ -1172,6 +1530,7 @@ function applyClassified(state, classified, now, meta) {
 
   if (classified.phase === "missing") {
     removeMonitored(state, videoId);
+    if (passive && !(state.active && state.active.videoId === videoId)) return null;
     if (state.active && state.active.videoId === videoId) {
       promoteOrClear(state, videoId, now, "unknown");
       if (state.lastKnown && state.lastKnown.videoId === videoId) {
@@ -1184,6 +1543,7 @@ function applyClassified(state, classified, now, meta) {
   if (classified.phase === "upload") {
     removeMonitored(state, videoId);
     if (state.active && state.active.videoId === videoId) promoteOrClear(state, videoId, now, "unknown");
+    if (meta && meta.suppressUploadNotifications) return null;
     if (takeClaim(state, videoId, "upload")) return { videoId, title, isLive: false };
   }
   return null;
@@ -1226,6 +1586,7 @@ async function applyVideoSnapshots(env, ctx, videos, requestedIds, meta = {}) {
     }
     clearInflight(state, meta.eventKey);
     rememberEvent(state, meta.eventKey);
+    rememberFeedSeen(state, meta.feedSeen, requestedIds);
     if (meta.verified) state.verification = { ok: true, checkedAt: now, error: null };
     return { notify };
   });

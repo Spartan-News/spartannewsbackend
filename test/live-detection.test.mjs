@@ -17,6 +17,9 @@ let calls;
 let onesignal;
 let videos;
 let searchItems;
+let feeds;
+let playlistItems;
+let livePage;
 
 class MemoryCache {
   constructor() {
@@ -158,6 +161,10 @@ function videoHits(list = calls) {
   return list.filter((url) => url.includes("/youtube/v3/videos"));
 }
 
+function playlistHits(list = calls) {
+  return list.filter((url) => url.includes("/youtube/v3/playlistItems"));
+}
+
 function assertNoSearch(label, list = calls) {
   const hits = searchHits(list);
   assert.deepEqual(hits, [], `${label} called search.list ${hits.length} time(s)`);
@@ -168,6 +175,9 @@ beforeEach(() => {
   onesignal = [];
   videos = new Map();
   searchItems = [];
+  feeds = { channel: null, livePlaylist: null };
+  playlistItems = null;
+  livePage = null;
   globalThis.caches = { default: new MemoryCache() };
   globalThis.fetch = async (input, init = {}) => {
     const url = String(input && input.url || input);
@@ -185,6 +195,33 @@ beforeEach(() => {
         .map((id) => videos.get(id))
         .filter((item) => item && typeof item === "object");
       return jsonResponse({ items });
+    }
+    if (url.includes("/youtube/v3/playlistItems")) {
+      if (playlistItems === "quota") return quotaResponse();
+      if (playlistItems === "down") throw new Error("playlist unavailable");
+      if (!Array.isArray(playlistItems)) return jsonResponse({ error: "unmocked" }, 404);
+      return jsonResponse({ items: playlistItems });
+    }
+    if (url.includes("youtube.com/feeds/videos.xml")) {
+      const spec = url.includes("playlist_id=") ? feeds.livePlaylist : feeds.channel;
+      if (spec === "down") throw new Error("feed unavailable");
+      if (typeof spec === "string") {
+        return new Response(spec, { status: 200, headers: { "Content-Type": "application/atom+xml" } });
+      }
+      return new Response("no feed", { status: 404 });
+    }
+    if (url.includes(`/channel/${CHANNEL}/live`)) {
+      if (livePage === "down") throw new Error("live page down");
+      if (livePage && livePage.redirect) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: `https://www.youtube.com/watch?v=${livePage.redirect}` },
+        });
+      }
+      if (typeof livePage === "string") {
+        return new Response(livePage, { status: 200, headers: { "Content-Type": "text/html" } });
+      }
+      return new Response("no live page", { status: 404 });
     }
     if (url.includes("api.onesignal.com")) {
       onesignal.push(JSON.parse(init.body));
@@ -211,6 +248,45 @@ async function postWebhook(env, ctx, xml) {
 async function runCron(env, ctx) {
   await worker.scheduled({ cron: "*/15 * * * *" }, env, ctx);
   await ctx.drain();
+}
+
+async function runMinuteCron(env, ctx) {
+  await worker.scheduled({ cron: "* * * * *" }, env, ctx);
+  await ctx.drain();
+}
+
+function atomFeed(entries) {
+  const body = entries.map((entry) => `  <entry>
+    <yt:videoId>${entry.videoId}</yt:videoId>
+    <yt:channelId>${entry.channelId || CHANNEL}</yt:channelId>
+    <title>${entry.title}</title>
+    <published>${entry.published || entry.updated}</published>
+    <updated>${entry.updated}</updated>
+  </entry>`).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+${body}
+</feed>`;
+}
+
+function liveHtml(videoId) {
+  return `<!DOCTYPE html><html><body><script>{"watchEndpoint":{"videoId":"${videoId}"},"videoPrimaryInfoRenderer":{"viewCount":{"videoViewCountRenderer":{"isLive":true}}}}</script></body></html>`;
+}
+
+function offlineHtml() {
+  return `<!DOCTYPE html><html><head><link rel="canonical" href="https://www.youtube.com/channel/${CHANNEL}"></head><body>{"videoId":"tYllGKortUQ"}</body></html>`;
+}
+
+function playlistEntry(videoId, title, publishedAt) {
+  return {
+    snippet: {
+      title,
+      publishedAt,
+      channelId: CHANNEL,
+      videoOwnerChannelId: CHANNEL,
+      resourceId: { kind: "youtube#video", videoId },
+    },
+  };
 }
 
 async function adminPost(env, ctx, body, authorization = "Bearer admin-secret") {
@@ -753,5 +829,226 @@ describe("YouTube live detection", { concurrency: false }, () => {
       videoId: null,
       title: "",
     });
+  });
+
+  test("cron discovers a livestream from the channel feed without a webhook", async () => {
+    const env = createEnv();
+    const ctx = createCtx();
+    const concertId = "-r1qlpS06eo";
+    const title = "Band Holiday Concert 12-10-2026";
+    feeds.channel = atomFeed([{ videoId: concertId, title, updated: "2026-12-11T00:00:10Z" }]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = offlineHtml();
+    remember(concertId, videoItem(concertId, {
+      title,
+      phase: "live",
+      actualStartTime: "2026-12-11T00:00:00Z",
+    }));
+
+    const start = calls.length;
+    await runMinuteCron(env, ctx);
+    const during = calls.slice(start);
+    assert.equal(searchHits(during).length, 0);
+    assert.ok(videoHits(during).some((url) => url.includes(encodeURIComponent(concertId)) || url.includes(concertId)));
+    const live = await checkLive(env, ctx);
+    assert.deepEqual(live.body, {
+      isLive: true,
+      status: "live",
+      videoId: concertId,
+      title,
+    });
+    assert.equal(onesignal.length, 1);
+    assert.equal(onesignal[0].headings.en, "🔴 Spartan News is live");
+    assert.equal(onesignal[0].collapse_id, `yt_live_${concertId}`);
+    assert.equal(onesignal[0].data.type, "youtube-live");
+    assert.equal(onesignal[0].data.videoId, concertId);
+    assert.equal(env.SCHEDULE_KV.dump().active_youtube_live_id, concertId);
+    const stored = JSON.parse(env.SCHEDULE_KV.dump().youtube_live_state);
+    assert.ok(stored.notified[`${concertId}:live`]);
+
+    const videosBefore = videoHits().length;
+    await runMinuteCron(env, ctx);
+    assert.ok(videoHits().length > videosBefore, "a live id is rechecked on the next minute");
+    assert.equal(onesignal.length, 1);
+
+    const replay = await postWebhook(env, ctx, atom({
+      videoId: concertId,
+      title,
+      updated: "2026-12-11T00:05:00Z",
+    }));
+    await ctx.drain();
+    assert.equal(replay.status, 200);
+    assert.equal(onesignal.length, 1);
+
+    caches.default.forgetApi();
+    remember(concertId, videoItem(concertId, {
+      title,
+      phase: "ended",
+      actualStartTime: "2026-12-11T00:00:00Z",
+      actualEndTime: "2026-12-11T00:38:00Z",
+    }));
+    feeds.channel = atomFeed([{ videoId: concertId, title, updated: "2026-12-11T00:38:37Z" }]);
+    await runMinuteCron(env, ctx);
+    assert.deepEqual((await checkLive(env, ctx)).body, OFFLINE);
+    assert.equal(onesignal.length, 1);
+    assert.equal(env.SCHEDULE_KV.dump().active_youtube_live_id, undefined);
+    assert.equal(env.SCHEDULE_KV.dump().active_youtube_live_status, "offline");
+    assertNoSearch("feed discovery");
+  });
+
+  test("channel live page discovers an in-progress stream the feed does not list", async () => {
+    const env = createEnv();
+    const ctx = createCtx();
+    const oldId = "oldUpload01";
+    feeds.channel = atomFeed([{ videoId: oldId, title: "Morning recap", updated: "2026-12-01T12:00:00Z" }]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = liveHtml(LIVE_ID);
+    remember(oldId, videoItem(oldId, { title: "Morning recap", phase: "upload" }));
+    remember(LIVE_ID, videoItem(LIVE_ID, {
+      title: LIVE_TITLE,
+      phase: "live",
+      actualStartTime: "2026-12-11T00:00:00Z",
+    }));
+
+    await runMinuteCron(env, ctx);
+    assert.deepEqual((await checkLive(env, ctx)).body, LIVE);
+    assert.equal(onesignal.length, 1);
+    assert.equal(onesignal[0].data.videoId, LIVE_ID);
+    assert.equal(onesignal.some((note) => note.data.type === "youtube-upload"), false);
+
+    await runMinuteCron(env, ctx);
+    assert.equal(onesignal.length, 1);
+    assert.deepEqual((await checkLive(env, ctx)).body, LIVE);
+    assertNoSearch("live page discovery");
+  });
+
+  test("a /live redirect is confirmed with videos.list before it is treated as live", async () => {
+    const env = createEnv();
+    const ctx = createCtx();
+    feeds.channel = atomFeed([]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = { redirect: LIVE_ID };
+    remember(LIVE_ID, videoItem(LIVE_ID, {
+      title: "Finished concert",
+      phase: "ended",
+      actualStartTime: "2026-12-09T00:00:00Z",
+      actualEndTime: "2026-12-09T01:00:00Z",
+    }));
+
+    await runMinuteCron(env, ctx);
+    assert.notEqual((await checkLive(env, ctx)).body.status, "live");
+    assert.equal(onesignal.length, 0);
+
+    caches.default.forgetApi();
+    remember(LIVE_ID, videoItem(LIVE_ID, {
+      title: LIVE_TITLE,
+      phase: "live",
+      actualStartTime: "2026-12-11T00:00:00Z",
+    }));
+    await runMinuteCron(env, ctx);
+    assert.deepEqual((await checkLive(env, ctx)).body, LIVE);
+    assert.equal(onesignal.length, 1);
+    assertNoSearch("live redirect");
+  });
+
+  test("discovery quota and feed errors do not report offline", async () => {
+    const env = createEnv();
+    const ctx = createCtx();
+    feeds.channel = "down";
+    feeds.livePlaylist = "down";
+    livePage = "down";
+    playlistItems = "quota";
+
+    await runMinuteCron(env, ctx);
+    assert.deepEqual((await checkLive(env, ctx)).body, {
+      isLive: null,
+      status: "unknown",
+      stale: true,
+      videoId: null,
+      title: "",
+    });
+    assert.equal(onesignal.length, 0);
+    assert.equal(videoHits().length, 0);
+    assertNoSearch("discovery sources down");
+
+    caches.default.forgetApi();
+    feeds.channel = atomFeed([{ videoId: LIVE_ID, title: LIVE_TITLE, updated: "2026-12-11T00:00:00Z" }]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = offlineHtml();
+    playlistItems = null;
+    videos.set(LIVE_ID, "quota");
+    await runMinuteCron(env, ctx);
+    const duringQuota = await checkLive(env, ctx);
+    assert.equal(duringQuota.body.status, "unknown");
+    assert.equal(duringQuota.body.stale, true);
+    assert.equal(duringQuota.body.isLive, null);
+    assert.notDeepEqual(duringQuota.body, OFFLINE);
+    assert.equal(onesignal.length, 0);
+    assert.notEqual(env.SCHEDULE_KV.dump().active_youtube_live_status, "offline");
+
+    caches.default.forgetApi();
+    remember(LIVE_ID, videoItem(LIVE_ID, {
+      title: LIVE_TITLE,
+      phase: "live",
+      actualStartTime: "2026-12-11T00:00:00Z",
+    }));
+    await runMinuteCron(env, ctx);
+    assert.deepEqual((await checkLive(env, ctx)).body, LIVE);
+    assert.equal(onesignal.length, 1);
+    assertNoSearch("discovery quota");
+  });
+
+  test("uploads playlist fallback discovers a stream when the feed is down", async () => {
+    const env = createEnv();
+    const ctx = createCtx();
+    feeds.channel = "down";
+    feeds.livePlaylist = "down";
+    livePage = offlineHtml();
+    playlistItems = [playlistEntry(LIVE_ID, LIVE_TITLE, "2026-12-11T00:00:00Z")];
+    remember(LIVE_ID, videoItem(LIVE_ID, {
+      title: LIVE_TITLE,
+      phase: "live",
+      actualStartTime: "2026-12-11T00:00:00Z",
+    }));
+
+    const start = calls.length;
+    await runMinuteCron(env, ctx);
+    const first = calls.slice(start);
+    assert.equal(playlistHits(first).length, 1);
+    assert.equal(searchHits(first).length, 0);
+    assert.deepEqual((await checkLive(env, ctx)).body, LIVE);
+    assert.equal(onesignal.length, 1);
+
+    const marked = calls.length;
+    await runMinuteCron(env, ctx);
+    const second = calls.slice(marked);
+    assert.equal(playlistHits(second).length, 0, "playlist scan stays throttled for two minutes");
+    assert.equal(onesignal.length, 1);
+    assert.ok(videoHits(second).some((url) => url.includes(LIVE_ID)));
+    assertNoSearch("playlist fallback");
+  });
+
+  test("a settled upload in the feed is not notified and is not polled again", async () => {
+    const env = createEnv();
+    const ctx = createCtx();
+    const uploadId = "uploadVid01";
+    feeds.channel = atomFeed([{ videoId: uploadId, title: "Morning recap", updated: "2026-12-01T12:00:00Z" }]);
+    feeds.livePlaylist = atomFeed([]);
+    livePage = offlineHtml();
+    remember(uploadId, videoItem(uploadId, { title: "Morning recap", phase: "upload" }));
+
+    await runMinuteCron(env, ctx);
+    assert.equal(onesignal.length, 0);
+    const quiet = await checkLive(env, ctx);
+    assert.equal(quiet.body.status, "unknown");
+    assert.notEqual(quiet.body.status, "offline");
+    assert.notEqual(quiet.body.status, "live");
+    const afterFirst = videoHits().length;
+    assert.ok(afterFirst >= 1);
+
+    await runMinuteCron(env, ctx);
+    assert.equal(videoHits().length, afterFirst, "settled feed ids are not sent to videos.list again");
+    assert.equal(onesignal.length, 0);
+    assertNoSearch("settled upload");
   });
 });
